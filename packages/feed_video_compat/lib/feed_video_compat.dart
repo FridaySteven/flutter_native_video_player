@@ -1,0 +1,646 @@
+/// Optional, bounded software preparation. Playback always returns to the
+/// native feed pool. This package is not a dependency of the core plugin.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
+
+import 'package:ffmpeg_kit_flutter_new_full/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_new_full/ffmpeg_kit_config.dart';
+import 'package:ffmpeg_kit_flutter_new_full/ffmpeg_session.dart';
+import 'package:ffmpeg_kit_flutter_new_full/ffprobe_session.dart';
+import 'package:ffmpeg_kit_flutter_new_full/return_code.dart';
+import 'package:ffmpeg_kit_flutter_new_full/statistics.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart'
+    show WidgetsBinding, WidgetsBindingObserver;
+import 'package:flutter_native_video_player/flutter_native_video_player.dart';
+
+import 'src/matroska.dart';
+import 'src/movie_files.dart';
+import 'src/movie_plan.dart';
+
+part 'src/movie_job.dart';
+part 'src/movie_stream.dart';
+part 'src/movie_replay_cache.dart';
+
+/// Converts eligible finite short files into a temporary MP4, off the UI
+/// thread. Network fetches are disabled unless the host provides [download].
+/// A downloader writes only to the given file and should abort when cancelled.
+typedef DownloadClip =
+    Future<void> Function(
+      Uri source,
+      File destination,
+      Future<void> cancelled,
+      int byteLimit,
+    );
+
+/// An opt-in downloader for public progressive videos at approved HTTPS origins.
+/// It never follows redirects or passes a remote URL to the codec library.
+/// For private media provide a [DownloadClip] with the host app's transport.
+DownloadClip httpsClipDownloader({required Set<Uri> allowedOrigins}) {
+  if (allowedOrigins.isEmpty ||
+      allowedOrigins.any(
+        (uri) =>
+            uri.scheme != 'https' ||
+            uri.host.isEmpty ||
+            uri.userInfo.isNotEmpty ||
+            !['', '/'].contains(uri.path) ||
+            uri.hasQuery ||
+            uri.hasFragment,
+      )) {
+    throw ArgumentError('Provide HTTPS origins without a path or credentials');
+  }
+  final origins = allowedOrigins.map((uri) => uri.origin).toSet();
+  return (source, destination, cancelled, limit) async {
+    if (source.scheme != 'https' ||
+        source.host.isEmpty ||
+        source.userInfo.isNotEmpty ||
+        !origins.contains(source.origin) ||
+        limit <= 0 ||
+        RegExp(r'\.(m3u8|mpd)$', caseSensitive: false).hasMatch(source.path)) {
+      throw ArgumentError('Expected an approved progressive HTTPS video');
+    }
+    final client = HttpClient()
+      ..autoUncompress = false
+      ..connectionTimeout = const Duration(seconds: 6);
+    var aborted = false;
+    unawaited(
+      cancelled.then((_) {
+        aborted = true;
+        client.close(force: true);
+      }),
+    );
+    try {
+      final request = await client.getUrl(source);
+      request.followRedirects = false;
+      request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+      final response = await request.close().timeout(
+        const Duration(seconds: 8),
+      );
+      final cache = response.headers[HttpHeaders.cacheControlHeader]
+          ?.join(',')
+          .toLowerCase();
+      final encoding = response.headers.value(
+        HttpHeaders.contentEncodingHeader,
+      );
+      if (response.statusCode != HttpStatus.ok ||
+          response.contentLength > limit ||
+          cache?.contains('no-store') == true ||
+          (encoding != null && encoding != 'identity')) {
+        throw const HttpException('Unexpected video response');
+      }
+      final sink = await destination.open(mode: FileMode.writeOnly);
+      try {
+        var received = 0;
+        await for (final bytes in response.timeout(
+          const Duration(seconds: 8),
+        )) {
+          received += bytes.length;
+          if (aborted || received > limit) {
+            throw const HttpException('Download stopped');
+          }
+          await sink.writeFrom(bytes);
+        }
+        if (aborted ||
+            received == 0 ||
+            (response.contentLength >= 0 &&
+                received != response.contentLength)) {
+          throw const HttpException('Incomplete video');
+        }
+      } finally {
+        await sink.close();
+      }
+    } finally {
+      client.close(force: true);
+    }
+  };
+}
+
+class LocalVideoCompatibility
+    implements FeedStreamingCompatibility, FeedPreloadCompatibility {
+  LocalVideoCompatibility({
+    this.download,
+    this.maxInputPixels = 4096 * 2304,
+    this.maxInputBytes = 64 * 1024 * 1024,
+    this.maxSeconds = 45,
+  }) : _movie = false,
+       replayCache = null,
+       allowSoftwareVideo = true {
+    if (maxInputPixels <= 0 ||
+        maxInputPixels > 8192 * 4320 ||
+        maxInputBytes <= 0 ||
+        maxSeconds <= 0 ||
+        maxSeconds > 120) {
+      throw ArgumentError('Invalid video preparation budget');
+    }
+  }
+
+  /// For explicit local movie playback. No remote download and no preloading
+  /// conversions. At most one movie copy is retained by this controller.
+  LocalVideoCompatibility.movie({
+    this.maxInputPixels = 4096 * 2304,
+    this.maxInputBytes = 16 * 1024 * 1024 * 1024,
+    this.maxSeconds = 6 * 60 * 60,
+    this.allowSoftwareVideo = true,
+    this.replayCache,
+  }) : _movie = true,
+       download = null {
+    if (maxInputPixels <= 0 ||
+        maxInputPixels > 8192 * 4320 ||
+        maxInputBytes <= 0 ||
+        maxInputBytes > 64 * 1024 * 1024 * 1024 ||
+        maxSeconds <= 0 ||
+        maxSeconds > 12 * 60 * 60) {
+      throw ArgumentError('Invalid movie preparation budget');
+    }
+  }
+
+  final bool _movie;
+  final MovieReplayCache? replayCache;
+  File? _played;
+
+  /// Call only after the native player actually displayed this copy. The
+  /// adapter retains exclusive ownership until the controller is disposed.
+  void keepForReplay(Uri source) {
+    if (!_closed && replayCache != null) _played = _files[source];
+  }
+
+  /// Applies to subsequent recovery attempts. Remux and audio repair remain
+  /// available when disabled. A successful native play never invokes FFmpeg.
+  @override
+  bool allowSoftwareVideo;
+  final DownloadClip? download;
+  final int maxInputPixels;
+  final int maxInputBytes;
+  final int maxSeconds;
+  final _files = <Uri, File>{};
+  final _sources = <Uri, (int, DateTime)>{};
+  Future<void> _tail = Future.value();
+  _Job? _job;
+  bool _closed = false;
+
+  LocalMovieStream? _opening;
+  LocalMovieStream? _active;
+  LocalMovieStream? get activeMovie =>
+      _active?.closed == false ? _active : null;
+
+  Uri? _indexed;
+  Future<LocalMovieStream?>? _index;
+
+  @override
+  void indexMovie(Uri source) {
+    // Media3 initialization and Matroska track admission can be expensive
+    // on a cold open. Never allocate the sound decoder speculatively.
+    if (!Platform.isAndroid ||
+        !_movie ||
+        _closed ||
+        !source.path.toLowerCase().endsWith('.mkv')) {
+      return;
+    }
+    cancel();
+    _indexed = source;
+    _index = _inspect(source);
+  }
+
+  @override
+  Future<FeedMovieStream?> openMovie(Uri source) async {
+    if (_indexed != source) cancel();
+    final stream = await (_index ?? _inspect(source));
+    if (stream == null || stream.closed || _closed) return null;
+    _opening = null;
+    _index = null;
+    _indexed = null;
+    _active?.close();
+    return _active = stream;
+  }
+
+  Future<LocalMovieStream?> _inspect(Uri source) async {
+    if (!_movie ||
+        _closed ||
+        source.scheme != 'file' ||
+        source.host.isNotEmpty ||
+        !source.path.startsWith('/') ||
+        source.hasQuery ||
+        source.hasFragment ||
+        !source.path.toLowerCase().endsWith('.mkv')) {
+      return null;
+    }
+    final stream = _opening = LocalMovieStream._();
+    var ready = false;
+    try {
+      final file = File.fromUri(source);
+      final stat = await file.stat();
+      if (stream.closed ||
+          stat.type != FileSystemEntityType.file ||
+          stat.size <= 0 ||
+          stat.size > maxInputBytes ||
+          stat.size > 512 * 1024 * 1024) {
+        return null;
+      }
+      final budget = await FeedResourceBudget.current().timeout(
+        const Duration(seconds: 5),
+      );
+      if (stream.closed ||
+          budget.hot ||
+          budget.constrained ||
+          (budget.availableMemory ?? 0x7fffffff) < 64 * 1024 * 1024) {
+        return null;
+      }
+      if (!await stream._open(file, stat, maxInputPixels, maxSeconds) ||
+          stream.closed) {
+        return null;
+      }
+      ready = true;
+      return stream;
+    } on Exception {
+      return null;
+    } finally {
+      if (!ready) {
+        if (identical(_opening, stream)) _opening = null;
+        stream.close();
+      }
+    }
+  }
+
+  @override
+  Uri? peek(Uri source) => _files[source]?.uri;
+
+  @override
+  Uri? cached(Uri source) {
+    if (_closed) return null;
+    if (!_files.containsKey(source) && replayCache != null) {
+      final entry = replayCache!._take(source);
+      if (entry != null) {
+        _files[source] = entry.output;
+        _sources[source] = entry.signature;
+      }
+    }
+    final hit = _files[source];
+    if (hit == null) return null;
+    if (!hit.existsSync() ||
+        (_movie &&
+            (_signature(File.fromUri(source).statSync()) != _sources[source] ||
+                !allowSoftwareVideo && !isRemuxed(hit.uri)))) {
+      _evict(source);
+      return null;
+    }
+    _files.remove(source);
+    _files[source] = hit;
+    return hit.uri;
+  }
+
+  @override
+  bool isRemuxed(Uri output) =>
+      (output.path.endsWith('/remuxed.mp4') ||
+          output.path.endsWith('/remuxed.mkv')) &&
+      _files.values.any((file) => file.uri == output);
+
+  @override
+  Future<Uri?> prepare(Uri source) => _enqueue(source, allowRemux: true);
+
+  @override
+  Future<Uri?> transcode(Uri source) => _enqueue(source, allowRemux: false);
+
+  @override
+  Future<Uri?> prepareMovie(
+    Uri source, {
+    required MovieRecovery recovery,
+    required void Function(FeedPreparation) onProgress,
+  }) {
+    if (!_movie && recovery == MovieRecovery.audio) return Future.value();
+    return _enqueue(
+      source,
+      allowRemux: recovery != MovieRecovery.software,
+      audioOnly: recovery == MovieRecovery.audio,
+      onProgress: onProgress,
+    );
+  }
+
+  Future<Uri?> _enqueue(
+    Uri source, {
+    required bool allowRemux,
+    bool audioOnly = false,
+    void Function(FeedPreparation)? onProgress,
+  }) async {
+    if (_closed) return null;
+    if (_movie &&
+        (source.scheme != 'file' ||
+            source.host.isNotEmpty ||
+            !source.path.startsWith('/') ||
+            source.hasQuery ||
+            source.hasFragment)) {
+      return null;
+    }
+    final existing = cached(source);
+    if (existing != null && (allowRemux || !isRemuxed(existing))) {
+      return existing;
+    }
+    cancel();
+    final job = _Job();
+    _job = job;
+    final work = _tail.then(
+      (_) => _movie
+          ? _runMovie(job, source, allowRemux, audioOnly, onProgress)
+          : _run(job, source, allowRemux),
+    );
+    _tail = work.then((_) {}, onError: (Object _) {});
+    try {
+      final result = await work;
+      final limit = job.limit;
+      if (result == null && limit != null && onProgress != null) {
+        throw FeedPreparationException(limit);
+      }
+      return result;
+    } finally {
+      if (identical(_job, job)) _job = null;
+    }
+  }
+
+  Future<Uri?> _run(_Job job, Uri source, bool allowRemux) async {
+    if (job.cancelled || _closed) return null;
+    final folder = await Directory.systemTemp.createTemp('feed-clip-');
+    var keep = false;
+    final timeout = Timer(const Duration(seconds: 30), job.cancel);
+    try {
+      if (job.cancelled) return null;
+      final input = File('${folder.path}/source');
+      final File file;
+      if (source.scheme == 'file') {
+        file = File.fromUri(source);
+      } else if (source.scheme == 'asset') {
+        final bytes = await rootBundle.load(source.pathSegments.join('/'));
+        if (job.cancelled || bytes.lengthInBytes > maxInputBytes) return null;
+        file = await input.writeAsBytes(
+          bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes),
+        );
+      } else if (download != null && source.scheme == 'https') {
+        await download!(source, input, job.signal.future, maxInputBytes);
+        file = input;
+      } else {
+        return null;
+      }
+      if (job.cancelled || await file.length() > maxInputBytes) return null;
+      final inputArgs = _inputArgs(file);
+      // Never pass a restrictive -max_pixels to FFprobe. When the input
+      // exceeds it, FFmpegKit 8 on Android can abort inside native cleanup.
+      // Check dimensions here before opening a bounded conversion job.
+      final metadata = await job.probe(inputArgs);
+      if (job.cancelled || metadata == null) return null;
+      final streams = (metadata['streams'] as List?)?.whereType<Map>();
+      final video = streams
+          ?.where((s) => s['codec_type'] == 'video')
+          .firstOrNull;
+      if (video == null) return null;
+      final width = video['width'] as int? ?? 0;
+      final height = video['height'] as int? ?? 0;
+      final seconds = double.tryParse('${metadata['format']?['duration']}');
+      if (seconds == null ||
+          !seconds.isFinite ||
+          seconds <= 0 ||
+          seconds > maxSeconds ||
+          width <= 0 ||
+          height <= 0 ||
+          width * height > maxInputPixels) {
+        return null;
+      }
+      final base = [
+        '-nostdin',
+        '-v',
+        'error',
+        '-xerror',
+        '-filter_threads',
+        '1',
+        '-max_pixels',
+        '$maxInputPixels',
+        ...inputArgs,
+        '-map',
+        '0:v:0',
+        '-map',
+        '0:a:0?',
+        '-map_metadata',
+        '-1',
+        '-sn',
+        '-dn',
+      ];
+      final finish = ['-t', '$maxSeconds', '-movflags', '+faststart'];
+      const aac = ['-c:a', 'aac', '-ac', '2', '-b:a', '96k'];
+      final container = metadata['format']?['format_name'];
+      final codec = video['codec_name'];
+      final canCopy =
+          allowRemux &&
+          const {'matroska,webm', 'mpegts', 'flv', 'avi'}.contains(container) &&
+          const {'h264', 'hevc'}.contains(codec) &&
+          video['pix_fmt'] == 'yuv420p';
+      var out = File('${folder.path}/remuxed.mp4');
+      var completed = false;
+      if (canCopy) {
+        final audio = streams!
+            .where((s) => s['codec_type'] == 'audio')
+            .firstOrNull;
+        completed = await job.encode([
+          ...base,
+          '-c:v',
+          'copy',
+          ...hevcRepair(video),
+          if (codec == 'hevc') ...['-tag:v', 'hvc1'],
+          if (audio == null || audio['codec_name'] == 'aac') ...[
+            '-c:a',
+            'copy',
+          ] else
+            ...aac,
+          ...finish,
+          out.path,
+        ]);
+        if (job.cancelled) return null;
+        completed = completed && await out.exists() && await out.length() > 0;
+        if (!completed && await out.exists()) await out.delete();
+      }
+      if (!completed) {
+        out = File('${folder.path}/playable.mp4');
+        completed = await job.encode([
+          ...base,
+          '-vf',
+          "fps=30,scale=w='min(854,iw)':h='min(854,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1",
+          '-pix_fmt',
+          'yuv420p',
+          '-c:v',
+          'mpeg4',
+          '-threads',
+          '1',
+          '-b:v',
+          '1200k',
+          '-maxrate',
+          '1800k',
+          '-bufsize',
+          '2400k',
+          '-g',
+          '30',
+          ...aac,
+          ...finish,
+          out.path,
+        ]);
+      }
+      if (!completed || job.cancelled || await out.length() == 0) return null;
+      if (file.path == input.path) await input.delete();
+      if (job.cancelled || _closed) return null;
+      _evict(source);
+      while (_files.length >= 3) {
+        _evict(_files.keys.first);
+      }
+      _files[source] = out;
+      keep = true;
+      return out.uri;
+    } on Exception {
+      return null;
+    } finally {
+      timeout.cancel();
+      if (!keep) await _remove(folder);
+    }
+  }
+
+  @override
+  void cancel() {
+    _indexed = null;
+    _index = null;
+    _opening?.close();
+    _opening = null;
+    _job?.cancel();
+    _job = null;
+  }
+
+  // folder is always created by createTemp above. Never derive a deletion
+  // target from the source URI or the application-supplied download.
+  static Future<void> _remove(Directory folder) async {
+    try {
+      await folder.delete(recursive: true);
+    } on FileSystemException {
+      // OS temporary storage can be reclaimed independently.
+    }
+  }
+
+  void _evict(Uri key) {
+    _sources.remove(key);
+    final file = _files.remove(key);
+    if (file == _played) _played = null;
+    if (file != null) {
+      unawaited(
+        _movie ? MovieFiles.shared.release(file.parent) : _remove(file.parent),
+      );
+    }
+  }
+
+  @override
+  void trim({Uri? keep}) {
+    replayCache?.clear();
+    _played = null;
+    for (final key in _files.keys.toList()) {
+      if (key != keep) _evict(key);
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_closed) return;
+    _closed = true;
+    cancel();
+    _active?.close();
+    for (final source in _files.keys.toList()) {
+      final output = _files[source]!;
+      final signature = _sources[source];
+      if (_played == output &&
+          signature != null &&
+          replayCache?._offer(source, signature, output) == true) {
+        _files.remove(source);
+        _sources.remove(source);
+      } else {
+        _evict(source);
+      }
+    }
+    _played = null;
+  }
+}
+
+// A plugin may retain statistics callback entries in its session history.
+// Detach the controller and its source as soon as this one command ends.
+class _Progress {
+  _Progress(this.update);
+  void Function(int)? update;
+  void receive(Statistics stats) => update?.call(stats.getTime());
+}
+
+class _Job {
+  final signal = Completer<void>();
+  FeedFailure? limit;
+  bool get cancelled => signal.isCompleted;
+  int? _sessionId;
+  _Progress? _progress;
+
+  void cancel() {
+    if (cancelled) return;
+    _progress?.update = null;
+    signal.complete();
+    _abort();
+  }
+
+  void _abort() {
+    final id = _sessionId;
+    // Passing null would cancel unrelated encodes in the host app.
+    if (id != null) {
+      unawaited(FFmpegKit.cancel(id).catchError((Object _) {}));
+    }
+  }
+
+  Future<Map<String, dynamic>?> probe(List<String> input) async {
+    if (cancelled) return null;
+    final session = await FFprobeSession.create([
+      '-v',
+      'error',
+      '-show_entries',
+      'stream=index,codec_type,codec_name,pix_fmt,width,height,level,color_transfer,channels,avg_frame_rate:stream_disposition=attached_pic:format=duration,format_name',
+      '-of',
+      'json',
+      ...input,
+    ]);
+    if (cancelled) return null;
+    _sessionId = session.getSessionId();
+    // Both mobile plugins dispatch these commands to background workers.
+    // Wait on their method result. The first event-channel completion can
+    // race the initial subscription on a cold Android launch.
+    try {
+      await FFmpegKitConfig.ffprobeExecute(
+        session,
+      ).timeout(const Duration(seconds: 20), onTimeout: cancel);
+      if (cancelled || !ReturnCode.isSuccess(await session.getReturnCode())) {
+        return null;
+      }
+      return jsonDecode(await session.getOutput() ?? '{}')
+          as Map<String, dynamic>;
+    } finally {
+      _sessionId = null;
+    }
+  }
+
+  Future<bool> encode(List<String> args, {void Function(int)? time}) async {
+    if (cancelled) return false;
+    final progress = _progress = time == null ? null : _Progress(time);
+    try {
+      final session = await FFmpegSession.create(
+        args,
+        null,
+        null,
+        progress?.receive,
+      );
+      if (cancelled) return false;
+      _sessionId = session.getSessionId();
+      await FFmpegKitConfig.ffmpegExecute(session);
+      return !cancelled && ReturnCode.isSuccess(await session.getReturnCode());
+    } finally {
+      progress?.update = null;
+      _progress = null;
+      _sessionId = null;
+    }
+  }
+}

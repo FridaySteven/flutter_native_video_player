@@ -1,0 +1,20 @@
+name: feed_video_compat
+description: Optional on-device preparation of short clips and local movies for flutter_native_video_player.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.12.2
+  flutter: '>=3.44.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_native_video_player:
+    path: ../..
+  ffi: ^2.2.0
+  ffmpeg_kit_flutter_new_full: 2.5.2
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
