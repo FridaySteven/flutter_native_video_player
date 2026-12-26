@@ -1005,6 +1005,76 @@ void main() {
     expect(adapter.requests, hasLength(1));
   });
 
+  testWidgets('a recovered feed restores just one compressed preload once', (
+    tester,
+  ) async {
+    final p = make(videos: clips(4))..select(1);
+    await frame();
+    Future<void> sample(int frames, int drops) async {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 730)),
+      );
+      await send({
+        'kind': 'state',
+        'phase': 'playing',
+        'texture': 7,
+        'width': 270,
+        'height': 480,
+        'frames': frames,
+        'dropped': drops,
+        'players': 1,
+        'position': frames * 34,
+      });
+    }
+
+    await sample(10, 10);
+    expect(events.last.method, 'trim');
+    p.replaceVideos(clips(5));
+    expect(events.last.arguments['neighbors'], isEmpty);
+    await sample(30, 10);
+    expect(events.last.arguments['neighbors'], isEmpty);
+    await sample(50, 10);
+    expect(events.last.method, 'window');
+    expect(events.last.arguments['single'], isTrue);
+    expect(events.last.arguments['neighbors'], [clips()[2].toMessage()]);
+    await sample(60, 20);
+    expect(events.last.method, 'trim');
+    await sample(80, 20);
+    await sample(100, 20);
+    expect(events.last.method, 'trim');
+    expect(activations, hasLength(1));
+    p.settle(2);
+    expect(activations.last.arguments['single'], isFalse);
+    expect(activations.last.arguments['neighbors'], hasLength(3));
+    p.stop();
+  });
+
+  testWidgets('OS memory warnings block a pending preload recovery', (
+    tester,
+  ) async {
+    final p = make()..select(0);
+    await frame();
+    for (var i = 1; i <= 3; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 730)),
+      );
+      await send({
+        'kind': 'state',
+        'phase': 'playing',
+        'texture': 7,
+        'width': 270,
+        'height': 480,
+        'frames': i * 20,
+        'dropped': 10,
+        'players': 1,
+      });
+      if (i == 1) p.didHaveMemoryPressure();
+    }
+    expect(events.map((event) => event.method), ['activate', 'trim', 'trim']);
+    expect(p.preview.value, isNull);
+    p.stop();
+  });
+
   testWidgets('preload uses local copies without validating every neighbor', (
     tester,
   ) async {

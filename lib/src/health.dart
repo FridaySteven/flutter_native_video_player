@@ -16,16 +16,20 @@ class PlaybackHealth {
   int _dropStart = 0;
   int _baseFrames = 0;
   int _baseDrops = 0;
+  int? _sampleTexture;
   int _badWindows = 0;
+  int _steadyWindows = 0;
   bool _waiting = true;
 
   bool get underPressure => _badWindows >= 1;
   bool get overloaded => _badWindows >= 2;
+  bool get steady => _steadyWindows >= 2;
 
   void reset(int now) {
     _waiting = true;
     _dropStart = now;
-    _baseFrames = _baseDrops = _badWindows = 0;
+    _sampleTexture = null;
+    _baseFrames = _baseDrops = _badWindows = _steadyWindows = 0;
     _frames = _position = _buffer = 0;
     _hasDuration = false;
     _start = _lastFrame = _lastVisible = _lastMovement = _lastData =
@@ -42,11 +46,20 @@ class PlaybackHealth {
     }
     final rendered = value.renderedFrames - _baseFrames;
     final dropped = value.droppedFrames - _baseDrops;
-    if (!value.isPlaying || !value.hasFrame || rendered < 0 || dropped < 0) {
+    // Native counters can keep increasing across an output replacement.
+    // Drop and recovery windows must describe a single visible texture.
+    final replaced =
+        _sampleTexture != null && _sampleTexture != value.textureId;
+    _sampleTexture = value.textureId;
+    if (!value.isPlaying ||
+        !value.hasFrame ||
+        replaced ||
+        rendered < 0 ||
+        dropped < 0) {
       _dropStart = now;
       _baseFrames = value.renderedFrames;
       _baseDrops = value.droppedFrames;
-      _badWindows = 0;
+      _badWindows = _steadyWindows = 0;
     } else if (now - _dropStart >= 700) {
       // Evaluate consecutive intervals, never the cumulative rate after a
       // seek. A single late frame must not trigger a rendition change.
@@ -56,6 +69,12 @@ class PlaybackHealth {
       _badWindows =
           !atDisplayRate && dropped >= 6 && dropped * 4 >= rendered + dropped
           ? _badWindows + 1
+          : 0;
+      // A stationary or repeatedly interrupted output is not recovery. Wait
+      // for two full intervals delivering pictures with at most 10% loss.
+      _steadyWindows =
+          rendered >= 6 && (atDisplayRate || dropped * 10 <= rendered + dropped)
+          ? _steadyWindows + 1
           : 0;
       _dropStart = now;
       _baseFrames = value.renderedFrames;

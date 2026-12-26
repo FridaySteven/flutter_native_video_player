@@ -10,6 +10,8 @@ import 'models.dart';
 
 part 'tracks.dart';
 
+enum _Preloads { normal, suspended, reduced, disabled }
+
 typedef FeedSurface = ({
   String id,
   int textureId,
@@ -173,7 +175,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
   bool _refreshed = false;
   bool _recovering = false;
   bool _reconnected = false;
-  bool _shedPreloads = false;
+  _Preloads _preloads = _Preloads.normal;
   bool _downgraded = false;
   bool _triedAudio = false;
   bool _triedVideoWindows = false;
@@ -476,7 +478,8 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     _resumeMs = initial ?? resume?.ms ?? 0;
     _rendition = null;
     _retried = _alternative = _refreshed = _reconnected = false;
-    _shedPreloads = _downgraded = false;
+    _preloads = _Preloads.normal;
+    _downgraded = false;
     _triedAudio = _triedVideoWindows = _rejectedRemux = false;
     _replacement = null;
     _copy = _localCopy(_video.uri, compatibility?.cached(_video.uri));
@@ -492,6 +495,11 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
   }
 
   Map<String, Object> _window() {
+    final limit = switch (_preloads) {
+      _Preloads.normal => 3,
+      _Preloads.reduced => 1,
+      _Preloads.suspended || _Preloads.disabled => 0,
+    };
     final near = _index + _direction;
     final back = _index - _direction;
     final far = _index + 2 * _direction;
@@ -512,8 +520,8 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
             back,
             far,
           ],
-        ])
-          if (valid(i)) neighbor(_videos[i]),
+        ].where(valid).take(limit))
+          neighbor(_videos[i]),
       ],
     };
   }
@@ -612,7 +620,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
           // Only a previously completed stream copy can promote an eligible
           // standby. Keep recovery and software-prepared encodes single.
           (_copy != null && (_attempts > 1 || !_remuxed)) ||
-          _shedPreloads,
+          _preloads != _Preloads.normal,
       'fresh': isStreamingMovie || _retried || _refreshed || restartParked,
       'favorNext': _favorNext,
       ..._window(),
@@ -835,14 +843,18 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       _resumeMs = state.position.inMilliseconds;
     }
     _health.sample(state, _now);
-    if (_shouldPlay &&
-        !_inactive &&
-        !_pip &&
-        speed <= 1 &&
-        _health.underPressure) {
-      if (!_shedPreloads) {
-        _shedPreloads = true;
-        trimMemory();
+    final foreground = _shouldPlay && !_inactive && !_pip && speed <= 1;
+    if (foreground && _health.underPressure) {
+      if (_preloads == _Preloads.normal || _preloads == _Preloads.reduced) {
+        // A transient burst during startup can pass. Only a light feed gets
+        // one opportunity to resume compressed preloading. Another burst,
+        // a user trim or an OS warning disables it for this selection.
+        final canRecover =
+            _preloads == _Preloads.normal &&
+            mode == FeedPlaybackMode.feed &&
+            !isStreamingMovie &&
+            state.width * state.height <= 1920 * 1088;
+        _trim(canRecover ? _Preloads.suspended : _Preloads.disabled);
       } else if (_health.overloaded && !_downgraded && _canDowngrade) {
         // Let Auto shed a manual override first. A later overload on the
         // automatic source can still fall back to a lighter file once.
@@ -850,10 +862,23 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
         _fail(FeedFailure.overloaded);
         return;
       }
+    } else if (foreground &&
+        _preloads == _Preloads.suspended &&
+        _health.steady &&
+        state.isPlaying &&
+        state.hasFrame &&
+        !state.isReversing &&
+        state.textureId == _surface.value?.textureId &&
+        state.playerCount == 1 &&
+        !isStreamingMovie &&
+        state.width * state.height <= 1920 * 1088) {
+      _preloads = _Preloads.reduced;
+      _send('window', {..._window(), 'single': true});
     }
     final next = m['preview'] as Map?;
     final nextId = state.preparedId;
-    if (nextId != null &&
+    if (_preloads == _Preloads.normal &&
+        nextId != null &&
         nextId != state.id &&
         next != null &&
         next['texture'] is int &&
@@ -1601,8 +1626,8 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       if (_rendition == track?._source) return true;
       _rendition = track?._source;
       _resumeMs = _pendingSeek ?? value.position.inMilliseconds;
-      _retried = _refreshed = _reconnected = _downgraded = _shedPreloads =
-          false;
+      _retried = _refreshed = _reconnected = _downgraded = false;
+      _preloads = _Preloads.normal;
       _alternative = false;
       _triedAudio = _triedVideoWindows = _rejectedRemux = false;
       _copy = _replacement = null;
@@ -1691,8 +1716,15 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     return await _query<bool>('exitPip') == true;
   }
 
-  void trimMemory() {
+  /// Releases speculative work and trims the adapter's temporary data.
+  ///
+  /// A foreground preparation in progress is canceled and reports
+  /// [FeedFailure.memoryPressure]. An active virtual stream can keep playing.
+  void trimMemory() => _trim(_Preloads.disabled);
+
+  void _trim(_Preloads preloads) {
     if (_disposed) return;
+    _preloads = preloads;
     _audioInspection = null;
     _previewRequest++;
     _outgoing.value = null;

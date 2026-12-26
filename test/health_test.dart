@@ -137,6 +137,44 @@ void main() {
     health.sample(loading, 0);
     expect(health.check(loading, 6000, retryRemote: true), isNull);
   });
+  test('preload recovery needs consecutive windows of advancing pictures', () {
+    final health = PlaybackHealth()..reset(0);
+    FeedPlayback sample(int frames, int drops, {int texture = 7}) =>
+        FeedPlayback(
+          phase: FeedPhase.playing,
+          textureId: texture,
+          width: 270,
+          height: 480,
+          renderedFrames: frames,
+          droppedFrames: drops,
+        );
+    health.sample(sample(10, 10), 750);
+    expect(health.underPressure, isTrue);
+    health.sample(sample(30, 10), 1500);
+    expect(health.steady, isFalse);
+    health.sample(sample(30, 10), 2250);
+    health.sample(sample(45, 11), 3000);
+    expect(health.steady, isFalse);
+    health.sample(sample(65, 12), 3750);
+    expect(health.steady, isTrue);
+    health.sample(loading, 3800);
+    expect(health.steady, isFalse);
+    health.sample(sample(85, 13), 4550);
+    health.sample(sample(105, 17), 5300);
+    expect(health.steady, isFalse);
+    health.reset(5400);
+    expect(health.steady, isFalse);
+    // A new output can inherit cumulative frame counters. It must establish
+    // its own two good intervals before the controller restores a preload.
+    health.sample(sample(20, 0), 6150);
+    health.sample(sample(40, 0, texture: 8), 6900);
+    expect(health.steady, isFalse);
+    health.sample(sample(60, 0, texture: 8), 7650);
+    expect(health.steady, isFalse);
+    health.sample(sample(80, 0, texture: 8), 8400);
+    expect(health.steady, isTrue);
+  });
+
   test('sustained drops differ from one hiccup or a decoder reset', () {
     final health = PlaybackHealth()..reset(0);
     FeedPlayback sample(int frames, int drops) => FeedPlayback(

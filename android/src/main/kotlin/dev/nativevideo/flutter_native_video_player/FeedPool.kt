@@ -316,10 +316,11 @@ internal class FeedPool(
                 if (preloading) sources.update(slot.item, neighbors, false)
             }
             "window" -> {
+                if (args["single"] == true) single = true
                 neighbors = window(args, slot.item)
                 // An appended forward source can outrank the parked reverse
                 // picture. Let tryWarm recycle that slot after its grace period.
-                standby?.let { if (it.item !in neighbors) discardStandby() }
+                standby?.let { if (single || it.item !in neighbors) discardStandby() }
                 warmTried = false
                 sources.update(slot.item, neighbors, preloading)
             }
@@ -529,6 +530,7 @@ internal class FeedPool(
 
     fun trim() {
         cancelReads()
+        preloading = false
         pressureUntil = SystemClock.elapsedRealtime() + 60000
         discardStandby()
         neighbors = emptyList()
