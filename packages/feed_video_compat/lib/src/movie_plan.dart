@@ -15,6 +15,9 @@ typedef StreamInfo = Map<String, dynamic>;
 /// Plans only a local, finite input that was probed with a demuxer allowlist.
 /// Limit simultaneous audio encoders and subtitle queues independently of size.
 class MoviePlan {
+  static const shortClipBytes = 64 * 1024 * 1024;
+  static const shortClipSeconds = 45;
+
   MoviePlan._(
     this.video,
     this.audio,
@@ -23,6 +26,7 @@ class MoviePlan {
     this.inputBytes,
     this.apple,
     this.audioOnly,
+    this.container,
   );
 
   final StreamInfo video;
@@ -32,6 +36,7 @@ class MoviePlan {
   final int inputBytes;
   final bool apple;
   final bool audioOnly;
+  final String container;
 
   static MoviePlan? inspect(
     StreamInfo metadata, {
@@ -106,6 +111,7 @@ class MoviePlan {
       inputBytes,
       apple,
       audioOnly,
+      metadata['format']?['format_name'] as String? ?? '',
     );
   }
 
@@ -116,6 +122,173 @@ class MoviePlan {
   bool get canEncode =>
       !audioOnly &&
       !const {'smpte2084', 'arib-std-b67'}.contains(video['color_transfer']);
+
+  // A regular encode cannot preserve HDR. Only the windowed path has a
+  // colour-managed SDR fallback, and only for a fully identified signal.
+  bool get toneMap =>
+      !audioOnly &&
+      const {'smpte2084', 'arib-std-b67'}.contains(video['color_transfer']) &&
+      video['color_primaries'] == 'bt2020' &&
+      video['color_space'] == 'bt2020nc' &&
+      video['pix_fmt'] == 'yuv420p10le';
+
+  // After native playback and indexing have failed, favour lossless stream
+  // copy for short clips. Do not wait for a complete long movie just to fix
+  // its container when on-demand software playback is allowed and viable.
+  bool get preferRemux =>
+      canRemux &&
+      inputBytes <= shortClipBytes &&
+      seconds <= shortClipSeconds &&
+      (apple ||
+          (video['width'] as int) * (video['height'] as int) <= 4096 * 2304) &&
+      (codec == 'hevc' && (apple || hevcRepair(video).isNotEmpty) ||
+          codec == 'mpeg4' ||
+          (codec == 'h264' || codec == 'hevc') &&
+              const {'yuv420p', 'yuvj420p'}.contains(video['pix_fmt']));
+
+  int get windowFps {
+    final parts = '${video['avg_frame_rate']}'.split('/');
+    if (parts.length != 2) return 30;
+    final n = int.tryParse(parts.first) ?? 0;
+    final d = int.tryParse(parts.last) ?? 0;
+    if (n <= 0 || d <= 0) return 30;
+    return (n / d).round().clamp(1, 30);
+  }
+
+  // Give UHD decoding more parallelism only when its extra reference
+  // pictures fit. Audio repair never opens a software video decoder.
+  int get windowThreads {
+    if (audioOnly) return 1;
+    return (video['width'] as int) * (video['height'] as int) > 1920 * 1088
+        ? 4
+        : 2;
+  }
+
+  int get windowMemory {
+    final pixels = (video['width'] as int) * (video['height'] as int);
+    return memoryLimit(audioOnly) +
+        10 * 1024 * 1024 +
+        (windowThreads - 1) * pixels * (video['pix_fmt'] == 'yuv420p' ? 2 : 3);
+  }
+
+  /// One short, independently seekable fragment. No shell or network input.
+  List<String> windowArguments(
+    List<String> input,
+    String output, {
+    required int maxPixels,
+    required int startMs,
+    required int durationMs,
+    required int byteLimit,
+    bool last = false,
+  }) {
+    // A seek to zero can jump past FLV's first keyframe. Program streams
+    // can seek into the middle of MP2 audio. Decode a bounded lead-in for
+    // those containers, trimming it before writing the requested section.
+    final transport = container == 'mpegts';
+    final lead = transport
+        ? startMs.clamp(0, 3000)
+        : codec == 'mpeg2video' ||
+              codec == 'flv1' ||
+              audio.any((track) => track['codec_name'] == 'mp2')
+        ? startMs.clamp(0, 2000)
+        : 0;
+    String time(int ms) => (ms / 1000).toStringAsFixed(3);
+    // An input seek can rebase MPEG-TS picture and sound differently.
+    // Keep the original relative timeline, then trim both to the same origin.
+    String origin(String prefix) => transport && startMs > 0
+        ? '${prefix}trim=start=${time(startMs)},${prefix}setpts=PTS-${time(startMs)}/TB,'
+        : '';
+    return [
+      '-nostdin',
+      '-v',
+      'error',
+      if (transport) ...['-copyts', '-start_at_zero'],
+      '-filter_threads',
+      windowThreads == 4 ? '2' : '1',
+      if (!audioOnly) ...['-max_pixels', '$maxPixels'],
+      if (startMs > lead) ...['-ss', time(startMs - lead)],
+      ...input,
+      if (!transport && lead > 0) ...['-ss', time(lead)],
+      if (!audioOnly) ...['-map', '0:${video['index']}'],
+      if (audio.isNotEmpty) ...['-map', '0:a:0'],
+      if (audioOnly) '-vn',
+      '-map_metadata',
+      '-1',
+      '-dn',
+      '-sn',
+      '-t',
+      time(durationMs),
+      if (!audioOnly) ...[
+        '-vf',
+        '${origin('')}${_windowFilter(last)}',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:v',
+        'mpeg4',
+        '-threads:v',
+        '2',
+        '-b:v',
+        '1200k',
+        '-maxrate',
+        '1800k',
+        '-bufsize',
+        '480k',
+        '-g',
+        '60',
+      ],
+      if (audio.isNotEmpty) ...[
+        '-af',
+        '${origin('a')}aresample=48000:async=1:first_pts=0,apad',
+        '-c:a',
+        'pcm_s16le',
+        '-ac',
+        '2',
+        '-ar',
+        '48000',
+        '-threads:a',
+        '1',
+      ],
+      if (!audioOnly) ...[
+        '-avoid_negative_ts',
+        'disabled',
+        '-movflags',
+        'empty_moov+default_base_moof+frag_custom+skip_trailer${toneMap ? '+write_colr' : ''}',
+      ],
+      '-f',
+      audioOnly ? 's16le' : 'mov',
+      '-fs',
+      '$byteLimit',
+      output,
+    ];
+  }
+
+  String _windowFilter(bool last) => [
+    'fps=$windowFps:start_time=0',
+    _scale,
+    if (toneMap) ...[
+      // Resize in the original signal first. Apply the tone curve to
+      // linear light, then explicitly signal the new BT.709 picture.
+      'format=yuv420p10le',
+      'zscale=transfer=linear:npl=100:matrixin=bt2020nc:primariesin=bt2020:transferin=${video['color_transfer']}',
+      'format=gbrpf32le',
+      'zscale=primaries=bt709',
+      // Do not turn highly saturated highlights into white bands.
+      'tonemap=tonemap=hable:desat=0',
+      'zscale=transfer=bt709:matrix=bt709:range=limited',
+      'format=yuv420p',
+      'sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA',
+      'sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL',
+    ],
+    // Some ASF timelines finish slightly after their last picture.
+    if (last) 'tpad=stop_mode=clone:stop_duration=0.5',
+  ].join(',');
+
+  static const _scale =
+      "scale=w='min(854,iw)':h='min(854,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1";
+
+  // Bundled feed clips also need explicit HDR conversion before writing SDR.
+  String get shortClipFilter =>
+      toneMap ? _windowFilter(false) : 'fps=30,$_scale';
 
   bool _convert(StreamInfo track) => audioOnly || track['codec_name'] != 'aac';
 
@@ -131,8 +304,7 @@ class MoviePlan {
         seconds != null &&
         seconds > 0 &&
         frames / seconds > 30;
-    return "${reduce ? 'fps=30,' : ''}"
-        "scale=w='min(854,iw)':h='min(854,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1";
+    return "${reduce ? 'fps=30,' : ''}$_scale";
   }
 
   FeedPreparationStage stage(bool copy) => !copy

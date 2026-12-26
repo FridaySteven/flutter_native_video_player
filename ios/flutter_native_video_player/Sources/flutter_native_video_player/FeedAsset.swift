@@ -4,11 +4,13 @@ import Flutter
 struct Clip: Hashable {
     let id: String
     let url: URL
+    let fileInput: Bool
 
     init?(_ map: [String: Any], registrar: FlutterPluginRegistrar) {
         guard let id = map["id"] as? String, let uri = map["uri"] as? String,
               let original = URL(string: uri) else { return nil }
         self.id = id
+        fileInput = original.isFileURL
         if original.scheme == "asset" {
             let key = registrar.lookupKey(forAsset: String(original.path.dropFirst()))
             guard let path = Bundle.main.path(forResource: key, ofType: nil) else { return nil }
@@ -53,6 +55,7 @@ struct VideoInfo {
     let warmable: Bool
     let codec: String
     var displayAspect: CGFloat?
+    var aperture: PictureAperture?
     var noPictureDeadline: Double?
     var largeAVC = false
     var audioUnsupported = false
@@ -127,6 +130,8 @@ struct VideoInfo {
 final class FeedAsset {
     let clip: Clip
     let asset: AVURLAsset
+    private var corrected: AVURLAsset?
+    var playbackAsset: AVURLAsset { corrected ?? asset }
     let cachedFile: URL?
     private(set) var resource: MovieResource?
     private(set) var result: Result<VideoInfo, EngineFailure>?
@@ -155,6 +160,7 @@ final class FeedAsset {
             return
         }
         let asset = self.asset
+        let localInput = clip.fileInput
         asset.loadValuesAsynchronously(forKeys: ["playable", "tracks"]) { [weak self] in
             var error: NSError?
             guard asset.statusOfValue(forKey: "playable", error: &error) == .loaded,
@@ -170,14 +176,35 @@ final class FeedAsset {
             let keys = ["decodable", "naturalSize", "nominalFrameRate",
                         "preferredTransform", "formatDescriptions"]
             track.loadValuesAsynchronously(forKeys: keys) { [weak self] in
-                let result = Self.inspect(track).map { inspected in
-                    guard asset.url.isLocalMovie else { return inspected }
-                    var info = inspected
-                    let audio = asset.tracks(withMediaType: .audio)
-                    info.audioUnsupported = !audio.isEmpty && audio.allSatisfy { !$0.isDecodable }
-                    return info
+                let result = Self.inspect(track)
+                guard case .success(var info) = result, asset.url.isLocalMovie else {
+                    DispatchQueue.main.async { self?.finish(result) }
+                    return
                 }
-                DispatchQueue.main.async { self?.finish(result) }
+                let audio = asset.tracks(withMediaType: .audio)
+                info.audioUnsupported = !audio.isEmpty && audio.allSatisfy { !$0.isDecodable }
+                let inspectSound = audio.isEmpty && localInput
+                let aperture = info.codec == "avc1" && info.aperture?.visible.origin != .zero ? info.aperture : nil
+                guard asset.url.isFileURL && (inspectSound || aperture != nil) else {
+                    DispatchQueue.main.async { [weak self, info] in self?.finish(.success(info)) }
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self, info] in
+                    var inspected = info
+                    if inspectSound && LocalMP4File.hasOmittedAudio(asset) { inspected.audioUnsupported = true }
+                    let file = aperture.flatMap { LocalMP4File(asset: asset, track: track, aperture: $0) }
+                    DispatchQueue.main.async { [weak self, inspected] in
+                        guard let self, !self.cancelled else { return }
+                        if let file, let url = URL(string: "feedmovie://avc/\(UUID().uuidString).mp4") {
+                            let output = AVURLAsset(url: url)
+                            let reader = MovieResource(file: file)
+                            output.resourceLoader.setDelegate(reader, queue: .main)
+                            self.resource = reader
+                            self.corrected = output
+                        }
+                        self.finish(.success(inspected))
+                    }
+                }
             }
         }
     }
@@ -224,6 +251,12 @@ final class FeedAsset {
             let dimensions = CMVideoFormatDescriptionGetPresentationDimensions(
                 format, usePixelAspectRatio: true, useCleanAperture: true)
             if dimensions.height > 0 { info.displayAspect = dimensions.width / dimensions.height }
+            if formats.count == 1, let aperture = PictureAperture(format) {
+                info.aperture = aperture
+                info.displayAspect = aperture.aspect
+                info.decodedPixels = max(info.decodedPixels,
+                    Double(aperture.encoded.width * aperture.encoded.height))
+            }
         }
         return .success(info)
     }
@@ -240,6 +273,7 @@ final class FeedAsset {
         cancelled = true
         completion = nil
         resource?.cancel()
+        corrected?.cancelLoading()
         asset.cancelLoading()
     }
 }

@@ -120,7 +120,7 @@ internal class FeedPool(
     }
 
     private fun slot(): FeedSlot {
-        val texture = textures.createSurfaceProducer()
+        val texture = textures.createSurfaceTexture()
         val player = try { sources.player() } catch (e: Exception) {
             texture.release()
             throw e
@@ -267,7 +267,10 @@ internal class FeedPool(
                 discardStandby()
                 val now = active ?: slot().also { active = it }
                 if (!play) now.hold()
-                now.load(target, sources.source(target, fresh), position, false, volume > 0f)
+                val audioBytes = (args["audioBytes"] as? Number)?.toLong()
+                val source = if (audioBytes != null) sources.withMovieAudio(target, token, audioBytes)
+                    else sources.source(target, fresh)
+                now.load(target, source, position, false, volume > 0f)
             }
             sources.update(target, neighbors, false)
             active!!.activate(token, args["loop"] == true, volume,

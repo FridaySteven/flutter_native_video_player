@@ -41,8 +41,8 @@ abstract interface class FeedMovieCompatibility
   });
 }
 
-/// A finite, random-access local MP4. The controller owns the successful
-/// result until selection, visibility or playback ownership changes.
+/// A finite, random-access local MP4 or Android audio replacement. Ownership
+/// ends on selection, visibility or playback ownership changes.
 abstract interface class FeedMovieStream {
   int get length;
 
@@ -63,6 +63,30 @@ abstract interface class FeedStreamingCompatibility
 
   /// Claim an index only once native playback has actually failed.
   Future<FeedMovieStream?> openMovie(Uri source);
+}
+
+/// On-demand recovery for a single local movie. A software video stream is
+/// an MP4. Android can also merge a PCM WAV stream with the original video.
+abstract interface class FeedWindowedCompatibility
+    implements FeedStreamingCompatibility {
+  /// The active movie includes an on-demand replacement audio track while
+  /// preserving the compressed video. This also covers audio inside an MP4.
+  bool get hasWindowedAudio;
+
+  /// Inspect container labels without decoding. For silent playback, return
+  /// a result only for a known mislabeled or omitted soundtrack. An omitted
+  /// track may need an on-demand audio conversion after identification.
+  Future<FeedMovieStream?> repairMovieLabels(
+    Uri source, {
+    required bool missingAudio,
+  });
+
+  /// For [MovieRecovery.audio] return only WAV audio. For repackage, prefer
+  /// a stream copy over reducing the video when one is available.
+  Future<FeedMovieStream?> openMovieWindows(
+    Uri source, {
+    required MovieRecovery recovery,
+  });
 }
 
 /// Native headroom for work in the app's temporary directory. This query

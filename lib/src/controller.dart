@@ -18,6 +18,42 @@ typedef FeedSurface = ({
   int rotation,
 });
 
+// Keep the public surface record stable. A crop belongs to the same picture
+// as its texture and follows it into the outgoing or preview slot on a drag.
+class _SurfaceNotifier extends ValueNotifier<FeedSurface?> {
+  _SurfaceNotifier() : super(null);
+  Rect? crop;
+
+  void show(FeedSurface? frame, Rect? source) {
+    final changed = crop != source;
+    crop = source;
+    if (changed && value == frame) {
+      notifyListeners();
+    } else {
+      value = frame;
+    }
+  }
+}
+
+Rect? _readCrop(Object? value) {
+  if (value case [num left, num top, num right, num bottom]) {
+    if (left >= 0 &&
+        top >= 0 &&
+        right <= 1 &&
+        bottom <= 1 &&
+        right > left &&
+        bottom > top) {
+      return Rect.fromLTRB(
+        left.toDouble(),
+        top.toDouble(),
+        right.toDouble(),
+        bottom.toDouble(),
+      );
+    }
+  }
+  return null;
+}
+
 /// One controller per feed. Controllers on the same Flutter engine share
 /// exclusive ownership of the native pool. Selecting a new feed revokes the
 /// previous one, including pending preparations and recovery attempts.
@@ -76,10 +112,18 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
 
   List<FeedVideo> _videos;
   List<FeedVideo> get videos => _videos;
-  final _surface = ValueNotifier<FeedSurface?>(null);
+  final _surface = _SurfaceNotifier();
   ValueListenable<FeedSurface?> get surface => _surface;
-  final _preview = ValueNotifier<FeedSurface?>(null);
-  final _outgoing = ValueNotifier<FeedSurface?>(null);
+  final _preview = _SurfaceNotifier();
+  final _outgoing = _SurfaceNotifier();
+
+  /// Normalized visible pixels before rotation. Null uses the whole texture.
+  Rect? sourceRectFor(FeedSurface frame) {
+    if (_surface.value == frame) return _surface.crop;
+    if (_preview.value == frame) return _preview.crop;
+    return _outgoing.value == frame ? _outgoing.crop : null;
+  }
+
   final _caption = ValueNotifier<String>('');
 
   /// Plain text to render in Flutter. Empty between cues and after a swipe.
@@ -132,6 +176,10 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
   bool _shedPreloads = false;
   bool _downgraded = false;
   bool _triedAudio = false;
+  bool _triedVideoWindows = false;
+  bool _rejectedRemux = false;
+  bool _checkedMissingAudio = false;
+  Object? _audioInspection;
   int _resumeMs = 0;
   double _volume;
   double _audibleVolume = 1;
@@ -141,6 +189,21 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
   Uri? _copy;
   FeedMovieStream? _stream;
   bool get isStreamingMovie => _stream != null;
+  MovieRecovery? _windowMode;
+
+  /// True for a lower-quality, on-demand video conversion, never a remux.
+  bool get isStreamingSoftware =>
+      isStreamingMovie && _windowMode == MovieRecovery.software;
+
+  bool get _separateAudio =>
+      isStreamingMovie && _windowMode == MovieRecovery.audio;
+
+  /// The original compressed picture is paired with on-demand audio.
+  bool get isStreamingAudio =>
+      _separateAudio ||
+      isStreamingMovie &&
+          compatibility is FeedWindowedCompatibility &&
+          (compatibility as FeedWindowedCompatibility).hasWindowedAudio;
 
   Duration? _firstFrame;
 
@@ -182,11 +245,17 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
   bool get _canDowngrade {
     if (_rendition != null || _manualVariant) return true;
     if (!_alternative && _video.alternative != null) return true;
-    if (_alternative && !_remuxed && !isStreamingMovie) return false;
+    if (isStreamingMovie || _alternative && !_remuxed) return false;
     // Keep the current decoder running if no cheaper source is allowed.
     // Reopening the same picture interrupts playback without reducing load.
     final adapter = compatibility;
     if (adapter == null) return false;
+    // A burst of 4K drops does not make decoding and encoding the same
+    // pictures in software cheaper. Keep the working movie and its clock.
+    // An actual freeze still goes through the watchdog.
+    if (adapter is FeedWindowedCompatibility && _video.uri.scheme == 'file') {
+      return false;
+    }
     return mode != FeedPlaybackMode.movie ||
         adapter is! FeedMovieCompatibility ||
         adapter.allowSoftwareVideo;
@@ -229,7 +298,9 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       if (old.uri != _video.uri) _initialPositionMs = null;
       _start();
     } else {
-      if (value.index != index) _publish(value.atIndex(index));
+      if (value.index != index) {
+        _publish(value.atIndex(index), crop: _surface.crop);
+      }
       if (!_held && !_background && _owns && !_recovering) {
         _send('window', _window());
       }
@@ -301,9 +372,9 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     if (!_inactive && (scrolling || (rapid && !warm))) {
       if (!_held) {
         if (_preview.value == null) {
-          _preview.value = _surface.value;
+          _preview.show(_surface.value, _surface.crop);
         } else {
-          _outgoing.value = _surface.value;
+          _outgoing.show(_surface.value, _surface.crop);
         }
         _send('hold');
         _invalidate();
@@ -347,7 +418,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     _rendition = null;
     _retried = _alternative = _refreshed = _reconnected = false;
     _shedPreloads = _downgraded = false;
-    _triedAudio = false;
+    _triedAudio = _triedVideoWindows = _rejectedRemux = false;
     _replacement = null;
     _copy = _localCopy(_video.uri, compatibility?.cached(_video.uri));
     _alternative = _copy != null;
@@ -378,7 +449,10 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       'neighbors': [
         for (final i in [
           near,
-          if (mode == FeedPlaybackMode.feed) ...[back, far],
+          if (mode == FeedPlaybackMode.feed && !isStreamingMovie) ...[
+            back,
+            far,
+          ],
         ])
           if (valid(i)) neighbor(_videos[i]),
       ],
@@ -389,6 +463,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     int? resumeToken,
     bool restartParked = false,
     FeedMovieStream? stream,
+    MovieRecovery? windowMode,
   }) {
     if (!_owns) {
       stream?.close();
@@ -404,12 +479,14 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     }
     _recovering = false;
     _firstFrame = null;
+    _checkedMissingAudio = false;
     if (stream != null) {
       if (_background) {
         stream.close();
         _triedAudio = false;
       } else {
         _stream = stream;
+        _windowMode = windowMode;
       }
     }
     if (_background) {
@@ -419,7 +496,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       return;
     }
     _attempts++;
-    final source = isStreamingMovie
+    final source = isStreamingMovie && !_separateAudio
         ? Uri.parse('feedmovie://local/$_generation/${_stream!.length}.mp4')
         : _rendition ??
               _copy ??
@@ -461,6 +538,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     });
     _send('activate', {
       'item': _video.toMessage(source),
+      if (_separateAudio) 'audioBytes': _stream!.length,
       'play': _shouldPlay,
       'loop': loop,
       'volume': _volume,
@@ -469,6 +547,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       'resumeToken': ?resumeToken,
       'single':
           mode == FeedPlaybackMode.movie ||
+          isStreamingMovie ||
           policy == DecoderPolicy.single ||
           _retried ||
           // Only a previously completed stream copy can promote an eligible
@@ -482,6 +561,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     final adapter = compatibility;
     if (mode == FeedPlaybackMode.movie &&
         source == null &&
+        !isStreamingMovie &&
         !_alternative &&
         _video.uri.scheme == 'file' &&
         adapter is FeedStreamingCompatibility) {
@@ -492,6 +572,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
   bool _current(int token) => _owns && token == _generation;
   int _invalidate() {
     final revision = _generation = ++_sequence;
+    _audioInspection = null;
     _closeMovie();
     compatibility?.cancel();
     _previewRequest++;
@@ -529,7 +610,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
           offset < 0 ||
           count <= 0 ||
           count > 262144 ||
-          offset + count > stream.length) {
+          offset > stream.length - count) {
         return null;
       }
       try {
@@ -615,16 +696,19 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     }
     if (kind != 'state') return;
     if (isStreamingMovie &&
+        !muted &&
         m['audioUnsupported'] == true &&
         m['audioSelected'] != true) {
       _fail(FeedFailure.unsupported);
       return;
     }
-    if (mode == FeedPlaybackMode.movie &&
+    if ((mode == FeedPlaybackMode.movie ||
+            compatibility is FeedWindowedCompatibility) &&
         compatibility is FeedMovieCompatibility &&
         _video.uri.scheme == 'file' &&
         !_alternative &&
         !_triedAudio &&
+        !muted &&
         m['audioUnsupported'] == true &&
         m['audioSelected'] != true) {
       _triedAudio = true;
@@ -716,13 +800,13 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
         next['texture'] is int &&
         (next['width'] as int? ?? 0) > 0 &&
         (next['height'] as int? ?? 0) > 0) {
-      _preview.value = (
+      _preview.show((
         id: nextId,
         textureId: next['texture'] as int,
         width: next['width'] as int,
         height: next['height'] as int,
         rotation: next['rotation'] as int? ?? 0,
-      );
+      ), _readCrop(next['crop']));
     } else {
       _preview.value = null;
     }
@@ -732,13 +816,67 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       if (backgroundClock) _resumeMs = 0;
       _endBackgroundAudio();
     }
-    _publish(state);
+    _publish(state, crop: _readCrop(m['crop']));
+    final adapter = compatibility;
+    final token = m['token'] as int;
+    if (_current(token) &&
+        adapter is FeedWindowedCompatibility &&
+        !_checkedMissingAudio &&
+        !_triedAudio &&
+        !muted &&
+        !_alternative &&
+        !isStreamingMovie &&
+        _rendition == null &&
+        _video.uri.scheme == 'file' &&
+        state.hasFrame &&
+        !ended &&
+        state.audioSelected == false &&
+        !state.audioUnsupported) {
+      _checkedMissingAudio = true;
+      unawaited(_checkAudioLabel(adapter, token, state.textureId!));
+    }
     if (ended && _inactive && _current(m['token'] as int)) {
       _updateVisibility();
     }
   }
 
-  void _publish(FeedPlayback state) {
+  // Some demuxers silently omit an unknown audio sample entry. Keep the
+  // picture playing unless a matching decoder configuration proves the error.
+  Future<void> _checkAudioLabel(
+    FeedWindowedCompatibility adapter,
+    int token,
+    int surface,
+  ) async {
+    final inspection = _audioInspection = Object();
+    try {
+      final stream = await adapter.repairMovieLabels(
+        _video.uri,
+        missingAudio: true,
+      );
+      if (stream == null) return;
+      if (!_current(token) ||
+          _audioInspection != inspection ||
+          _recovering ||
+          _inactive ||
+          _held ||
+          muted ||
+          value.textureId != surface ||
+          value.audioSelected != false ||
+          value.phase == FeedPhase.ended ||
+          stream.length <= 0) {
+        stream.close();
+        return;
+      }
+      _triedAudio = true;
+      _load(stream: stream);
+    } on Exception {
+      // The audio inspection is optional. A genuinely silent file is playable.
+    } finally {
+      if (_audioInspection == inspection) _audioInspection = null;
+    }
+  }
+
+  void _publish(FeedPlayback state, {Rect? crop}) {
     if (state.phase != FeedPhase.selecting) _outgoing.value = null;
     if (!state.hasFrame &&
         state.phase != FeedPhase.selecting &&
@@ -746,20 +884,24 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
             state.id == _preview.value?.id)) {
       _preview.value = null;
     }
-    _surface.value = state.hasFrame
-        ? (
-            id: state.id!,
-            textureId: state.textureId!,
-            width: state.width,
-            height: state.height,
-            rotation: state.rotation,
-          )
-        : null;
+    _surface.show(
+      state.hasFrame
+          ? (
+              id: state.id!,
+              textureId: state.textureId!,
+              width: state.width,
+              height: state.height,
+              rotation: state.rotation,
+            )
+          : null,
+      state.hasFrame ? crop : null,
+    );
     value = state;
   }
 
   void _fail(FeedFailure issue, {bool audioOnly = false}) {
     if (!_owns || _recovering || value.phase == FeedPhase.failed) return;
+    _audioInspection = null;
     _recovering = true;
     _watchdog?.cancel();
     if (!_firstFrameClock.isRunning) {
@@ -773,12 +915,25 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     _backgroundAudio = _pip = _enteringPip = false;
     _background = _inactive;
     if (isStreamingMovie) {
+      // Only an explicitly playable original can safely return to video-only
+      // playback. An indexed movie may have failed container admission too.
+      final sound = _triedAudio;
       _closeMovie();
       if (issue == FeedFailure.memoryPressure || issue == FeedFailure.thermal) {
         _finish(issue);
       } else {
         _pending();
-        unawaited(_prepareCopy(token, issue, tryStream: false));
+        unawaited(
+          _prepareCopy(
+            token,
+            issue,
+            tryStream: false,
+            audioOnly:
+                sound &&
+                issue != FeedFailure.decoderLost &&
+                issue != FeedFailure.overloaded,
+          ),
+        );
       }
       return;
     }
@@ -874,21 +1029,92 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       _load();
       return;
     }
+    final stalledOpening =
+        issue == FeedFailure.stalled &&
+        _firstFrame == null &&
+        compatibility is FeedWindowedCompatibility &&
+        _video.uri.scheme == 'file';
     if (_canPrepare &&
-        {
-          FeedFailure.unsupported,
-          FeedFailure.corrupt,
-          FeedFailure.decoder,
-          FeedFailure.decoderLost,
-          FeedFailure.rendering,
-          FeedFailure.overloaded,
-        }.contains(issue)) {
+        (stalledOpening ||
+            {
+              FeedFailure.unsupported,
+              FeedFailure.corrupt,
+              FeedFailure.decoder,
+              FeedFailure.decoderLost,
+              FeedFailure.rendering,
+              FeedFailure.overloaded,
+            }.contains(issue))) {
       final token = _generation;
       _pending();
       unawaited(_prepareCopy(token, issue));
       return;
     }
     _finish(issue);
+  }
+
+  // A successful result is handed off exactly once. Every asynchronous
+  // boundary rechecks the selection before trying another decoder or source.
+  Future<bool> _tryLocalStream(
+    int token,
+    Uri source,
+    FeedStreamingCompatibility adapter,
+    MovieRecovery recovery,
+  ) async {
+    bool accept(FeedMovieStream? stream, MovieRecovery mode) {
+      if (!_current(token)) {
+        stream?.close();
+        return true;
+      }
+      if (stream == null) return false;
+      if (stream.length <= 0) {
+        stream.close();
+        return false;
+      }
+      if (mode == MovieRecovery.software && _copy != null) {
+        // This stream replaces a rejected remux. Resume from the original
+        // timeline, and do not reopen that file on a later fallback.
+        _rejectedRemux = true;
+        _copy = null;
+        _alternative = false;
+      }
+      _retried = false;
+      _load(stream: stream, windowMode: mode);
+      return true;
+    }
+
+    final audioOnly = recovery == MovieRecovery.audio;
+    if (recovery != MovieRecovery.software) {
+      if (adapter is FeedWindowedCompatibility) {
+        final labels = await adapter.repairMovieLabels(
+          source,
+          missingAudio: audioOnly,
+        );
+        if (accept(labels, MovieRecovery.repackage)) return true;
+        if (audioOnly && defaultTargetPlatform == TargetPlatform.android) {
+          final sound = await adapter.openMovieWindows(
+            source,
+            recovery: recovery,
+          );
+          if (accept(sound, MovieRecovery.audio)) return true;
+        }
+      }
+      final indexed = await adapter.openMovie(source);
+      if (accept(indexed, MovieRecovery.repackage)) return true;
+    }
+    if (audioOnly ||
+        _triedVideoWindows ||
+        !adapter.allowSoftwareVideo ||
+        adapter is! FeedWindowedCompatibility) {
+      return false;
+    }
+    final video = await adapter.openMovieWindows(source, recovery: recovery);
+    // A packaging attempt may defer to a lossless remux without ever
+    // starting a video encoder. Keep the software attempt available.
+    if (_current(token) &&
+        (video != null || recovery == MovieRecovery.software)) {
+      _triedVideoWindows = true;
+    }
+    return accept(video, MovieRecovery.software);
   }
 
   Future<void> _prepareCopy(
@@ -901,20 +1127,23 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     try {
       final source = _replacement ?? _video.uri;
       final adapter = compatibility!;
-      final movie =
-          mode == FeedPlaybackMode.movie &&
+      final local =
+          (mode == FeedPlaybackMode.movie ||
+              adapter is FeedWindowedCompatibility) &&
           source.scheme == 'file' &&
           adapter is FeedMovieCompatibility;
       // A rejected container can appear as a parser or decoder error.
       // Never retry the same bitstream after a service crash or overload.
       final forceEncode =
           _copy != null ||
-          (movie
+          _rejectedRemux ||
+          (local
               ? issue == FeedFailure.decoderLost ||
-                    issue == FeedFailure.overloaded
+                    issue == FeedFailure.overloaded ||
+                    issue == FeedFailure.stalled && adapter.allowSoftwareVideo
               : issue != FeedFailure.unsupported);
       final Future<Uri?> job;
-      if (movie) {
+      if (local) {
         if (forceEncode && !adapter.allowSoftwareVideo) {
           _finish(issue);
           return;
@@ -924,28 +1153,33 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
           fraction: null,
         );
         if (!_current(token)) return;
-        if (tryStream &&
-            !forceEncode &&
+        final recovery = audioOnly
+            ? MovieRecovery.audio
+            : forceEncode
+            ? MovieRecovery.software
+            : MovieRecovery.repackage;
+        // If an indexed picture cannot decode, never claim the same index
+        // again. Try a bounded video conversion before a completed file.
+        // An audio-only repair must preserve the playable picture.
+        final afterIndex =
+            !tryStream &&
+            !audioOnly &&
+            !_triedVideoWindows &&
+            adapter is FeedWindowedCompatibility &&
+            adapter.allowSoftwareVideo;
+        if ((tryStream || afterIndex) &&
             adapter is FeedStreamingCompatibility) {
-          final stream = await adapter.openMovie(source);
-          if (!_current(token)) {
-            stream?.close();
-            return;
-          }
-          if (stream != null && stream.length > 0) {
-            _retried = false;
-            _load(stream: stream);
-            return;
-          }
-          stream?.close();
+          final handled = await _tryLocalStream(
+            token,
+            source,
+            adapter,
+            afterIndex ? MovieRecovery.software : recovery,
+          );
+          if (handled || !_current(token)) return;
         }
         job = adapter.prepareMovie(
           source,
-          recovery: audioOnly
-              ? MovieRecovery.audio
-              : forceEncode
-              ? MovieRecovery.software
-              : MovieRecovery.repackage,
+          recovery: recovery,
           onProgress: (progress) {
             if (_current(token) && _recovering && _preparation.value != null) {
               _preparation.value = progress;
@@ -960,7 +1194,9 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       final copy = _localCopy(
         source,
         await job.timeout(
-          movie ? const Duration(hours: 3) : const Duration(seconds: 35),
+          local && mode == FeedPlaybackMode.movie
+              ? const Duration(hours: 3)
+              : const Duration(seconds: 35),
         ),
       );
       if (!_current(token)) return;
@@ -1130,7 +1366,16 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     }
     if (volume > 0) _audibleVolume = volume;
     _volume = volume;
-    if (muted) _endBackgroundAudio();
+    if (muted) {
+      if (_audioInspection != null) {
+        // A subsequent unmute can request a new inspection. It must not
+        // revive a conversion that the user already cancelled.
+        _audioInspection = null;
+        _checkedMissingAudio = false;
+        compatibility?.cancel();
+      }
+      _endBackgroundAudio();
+    }
     if (_owns && !_held) _send('volume', {'volume': volume});
     if (_inactive) _updateVisibility();
     notifyListeners();
@@ -1300,6 +1545,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       _retried = _refreshed = _reconnected = _downgraded = _shedPreloads =
           false;
       _alternative = false;
+      _triedAudio = _triedVideoWindows = _rejectedRemux = false;
       _copy = _replacement = null;
       _attempts = 0;
       _firstFrameClock
@@ -1388,6 +1634,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
 
   void trimMemory() {
     if (_disposed) return;
+    _audioInspection = null;
     _previewRequest++;
     _outgoing.value = null;
     _preview.value = null;
@@ -1459,7 +1706,9 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     _background = hidden;
     if (!_owns || value.phase == FeedPhase.failed) return;
     if (hidden) {
-      if (_preparation.value != null || isStreamingMovie) _triedAudio = false;
+      if (_preparation.value != null || isStreamingMovie) {
+        _triedAudio = _triedVideoWindows = false;
+      }
       if (_held) {
         _start();
         _send('release');

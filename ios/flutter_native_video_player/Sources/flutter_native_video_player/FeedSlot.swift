@@ -58,6 +58,9 @@ final class FeedSlot {
     private var width = 0
     private var height = 0
     private var rotation = 0
+    private var crop: [Double]?
+    private var bufferSize = CGSize.zero
+    private var cleanRect = CGRect.zero
     private var start = 0
     private var epoch = 0
     private var seeking = false
@@ -128,6 +131,10 @@ final class FeedSlot {
         info?.largeAVC == true && source?.asset.url.isLocalMovie == true
     }
 
+    private var shortBuffer: Bool {
+        scheduleStart || (source?.resource != nil && info?.codec == "mp4v")
+    }
+
     private func prepare(_ info: VideoInfo) {
         guard let source else { return }
         guard owner?.allowsPicture(info) == true else {
@@ -135,10 +142,11 @@ final class FeedSlot {
             return
         }
         self.info = info
-        let item = AVPlayerItem(asset: source.asset)
+        let item = AVPlayerItem(asset: source.playbackAsset)
+        source.resource?.hasPicture = false
         source.resource?.item = item
         player.automaticallyWaitsToMinimizeStalling = !scheduleStart && source.resource == nil
-        item.preferredForwardBufferDuration = scheduleStart || speculative ? 0.7 : 3
+        item.preferredForwardBufferDuration = shortBuffer || speculative ? 0.7 : 3
         let out = AVPlayerItemVideoOutput(pixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferMetalCompatibilityKey as String: true,
@@ -236,7 +244,7 @@ final class FeedSlot {
         speculative = false
         self.loop = loop
         self.speed = speed
-        player.currentItem?.preferredForwardBufferDuration = scheduleStart ? 0.7 : 3
+        player.currentItem?.preferredForwardBufferDuration = shortBuffer ? 0.7 : 3
         setVolume(volume)
         play ? resume() : pause()
         if first { registry.textureFrameAvailable(textureID) }
@@ -456,6 +464,7 @@ final class FeedSlot {
         let id = seekEpoch
         let token = selection
         seeking = true
+        source?.resource?.hasPicture = false
         lastFrameTime = -1
         ended = false
         cancelPreroll()
@@ -589,6 +598,7 @@ final class FeedSlot {
             player.automaticallyWaitsToMinimizeStalling = true
         }
         texture.replace(pixel)
+        source?.resource?.hasPicture = true
         frames += 1
         if lastFrameTime >= 0, pts.seconds.isFinite, info.fps > 0 {
             let delta = (pts.seconds - lastFrameTime) * Double(info.fps)
@@ -596,11 +606,23 @@ final class FeedSlot {
         }
         lastFrameTime = pts.seconds.isFinite ? pts.seconds : -1
         registry.textureFrameAvailable(textureID)
+        let buffer = CGSize(width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
+        let clean = CVImageBufferGetCleanRect(pixel)
+        var sourceCrop = crop
+        if buffer != bufferSize || clean != cleanRect {
+            sourceCrop = info.aperture?.crop(buffer: buffer) ??
+                PictureAperture.fromBuffer(buffer, clean: clean)?.crop(buffer: buffer)
+            bufferSize = buffer
+            cleanRect = clean
+        }
+        var display = CVImageBufferGetDisplaySize(pixel)
+        if let aperture = info.aperture, aperture.matches(buffer) { display = aperture.visible.size }
         let (displayWidth, displayHeight) = VideoInfo.displaySize(
-            CVImageBufferGetDisplaySize(pixel), encodedWidth: CVPixelBufferGetWidth(pixel),
+            display, encodedWidth: CVPixelBufferGetWidth(pixel),
             encodedHeight: CVPixelBufferGetHeight(pixel), aspect: info.displayAspect,
             rotation: info.rotation)
-        if !first || displayWidth != width || displayHeight != height {
+        if !first || displayWidth != width || displayHeight != height || sourceCrop != crop {
+            crop = sourceCrop
             width = displayWidth
             height = displayHeight
             rotation = info.rotation
@@ -654,11 +676,15 @@ final class FeedSlot {
                 $0.isEnabled && $0.assetTrack?.mediaType == .audio
             }
         }
+        if first, let crop { data["crop"] = crop }
         if let info { data["decoder"] = "AVPlayer/" + info.codec }
         return data
     }
 
     private func reset() {
+        crop = nil
+        bufferSize = .zero
+        cleanRect = .zero
         pausedPicture = nil
         selection = nil
         epoch += 1

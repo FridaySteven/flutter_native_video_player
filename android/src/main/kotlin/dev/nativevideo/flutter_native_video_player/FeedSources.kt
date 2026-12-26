@@ -14,18 +14,26 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistParserFactory
 import androidx.media3.exoplayer.hls.playlist.FilteringHlsPlaylistParserFactory
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.FilteringMediaSource
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.preload.DefaultPreloadManager
 import androidx.media3.exoplayer.source.preload.DefaultPreloadManager.PreloadStatus
 import androidx.media3.exoplayer.source.preload.PreloadManagerListener
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.trackselection.ExoTrackSelection
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.ForwardingExtractor
+import androidx.media3.extractor.ts.TsExtractor
 import java.io.File
 
 @UnstableApi
@@ -47,8 +55,16 @@ internal class FeedSelector(private val app: Context, private val admission: Cod
         params: Parameters, audioLanguage: String?
     ): android.util.Pair<ExoTrackSelection.Definition, Int>? {
         memoryLimited = false
-        val choice = super.selectVideoTrack(info, support, mixed, params, audioLanguage)
-            ?: return null
+        val normal = super.selectVideoTrack(info, support, mixed, params, audioLanguage)
+        // Prefer a fully supported rendition. Keep audio and standby policy
+        // strict. A local 4K60 track can be playable despite 4K30 performance
+        // points (the exact same samples often play after a container change).
+        val choice = normal ?: run {
+            if (speculative) return null
+            super.selectVideoTrack(info, support, mixed,
+                params.buildUpon().setExceedRendererCapabilitiesIfNecessary(true).build(),
+                audioLanguage) ?: return null
+        }
         val tracks = choice.first
         val safe = tracks.tracks.filter {
             val format = tracks.group.getFormat(it)
@@ -58,7 +74,7 @@ internal class FeedSelector(private val app: Context, private val admission: Cod
                     memoryLimited = true
                     false
                 }
-                else -> admission.permitted(format)
+                else -> admission.permitted(format) && (normal != null || admission.canTryHardware(format))
             }
         }
         if (safe.isEmpty()) return null
@@ -74,7 +90,9 @@ internal class FeedSelector(private val app: Context, private val admission: Cod
             return try {
                 val decoder = MediaCodecUtil.getDecoderInfos("video/avc", false, false)
                     .firstOrNull { (activeName == null || it.name == activeName) && it.isFormatSupported(app, f) }
-                decoder != null && decoder.hardwareAccelerated && decoder.maxSupportedInstances >= 2
+                decoder != null && decoder.hardwareAccelerated && decoder.maxSupportedInstances >= 2 &&
+                    !(OffsetCrop.affected(decoder.name) &&
+                        OffsetCrop.present(f.sampleMimeType, f.initializationData))
             } catch (_: Exception) { false }
         }
     }
@@ -94,6 +112,31 @@ internal object FeedDisk {
     }
 }
 
+/** Large pictures can put more than a megabyte between MPEG-TS program clock
+ * references. Bound the duration and seek probe independently of load control. */
+@UnstableApi
+private class FeedExtractors(
+    private val factory: ExtractorsFactory = DefaultExtractorsFactory()
+        .setTsExtractorTimestampSearchBytes(2 * 1024 * 1024)
+) : ExtractorsFactory by factory {
+    override fun createExtractors(uri: Uri, responseHeaders: Map<String, List<String>>): Array<Extractor> {
+        val extractors = factory.createExtractors(uri, responseHeaders)
+        if (uri.scheme != "file" && uri.scheme != "asset") return extractors
+        return Array(extractors.size) { index ->
+            val extractor = extractors[index]
+            if (extractor.underlyingImplementation !is TsExtractor) extractor
+            else object : ForwardingExtractor(extractor) {
+                override fun seek(position: Long, timeUs: Long) {
+                    // The TS seeker locates clock references, not keyframes.
+                    // Leave Media3's sample queues and rendering target at
+                    // timeUs while the extractor reads a bounded lead-in.
+                    super.seek(position, PlaybackPolicy.transportSearchUs(timeUs))
+                }
+            }
+        }
+    }
+}
+
 /** Compressed media only. Prepared sources and players share a playback looper,
  * track policy and bandwidth estimate. Distant items are explicitly evicted. */
 @UnstableApi
@@ -104,13 +147,13 @@ internal class FeedSources(
 ) {
     private val http = DefaultHttpDataSource.Factory()
         .setConnectTimeoutMs(6500).setReadTimeoutMs(8000)
-    private val direct = DefaultMediaSourceFactory(DefaultDataSource.Factory(app, http))
+    private val direct = DefaultMediaSourceFactory(DefaultDataSource.Factory(app, http), FeedExtractors())
     private val movies = DefaultMediaSourceFactory(androidx.media3.datasource.DataSource.Factory { MovieDataSource(channel) })
     private val cached by lazy {
         val cache = FeedDisk.get(app) ?: return@lazy direct
         val factory = CacheDataSource.Factory().setCache(cache)
             .setUpstreamDataSourceFactory(http).setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        DefaultMediaSourceFactory(DefaultDataSource.Factory(app, factory))
+        DefaultMediaSourceFactory(DefaultDataSource.Factory(app, factory), FeedExtractors())
     }
     private val keys = mutableMapOf<MediaItem, Int>()
     private var key = 0
@@ -126,10 +169,15 @@ internal class FeedSources(
             else -> PreloadStatus.PRELOAD_STATUS_NOT_PRELOADED
         }
     }.setRenderersFactory(FeedRenderers(app, admission).setMediaCodecSelector(admission)
+        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
         .setEnableDecoderFallback(true))
         .setTrackSelectorFactory { FeedSelector(it, admission) }
         .setLoadControl(DefaultLoadControl.Builder()
             .setBufferDurationsMs(1500, 5500, 150, 700)
+            // A high-bitrate GOP can fill the byte target before even the
+            // first playable time range. Media3 still enforces heap headroom
+            // and keeps compressed PRELOAD allocations on the byte limit.
+            .setPrioritizeTimeOverSizeThresholds(true)
             .setTargetBufferBytes(if (constrained) 8 * 1024 * 1024 else 16 * 1024 * 1024)
             .build())
     private val manager = factory.build().apply {
@@ -144,6 +192,16 @@ internal class FeedSources(
     }
 
     fun player(): ExoPlayer = factory.buildExoPlayer()
+
+    // Keep the local picture and captions. Media3's merged timeline drives
+    // the seekable PCM replacement and video from the same playback clock.
+    fun withMovieAudio(item: MediaItem, token: Long, length: Long): MediaSource {
+        require(item.localConfiguration?.uri?.scheme == "file" && length in 45L..0xffffffffL)
+        val original = FilteringMediaSource(direct.createMediaSource(item),
+            setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_TEXT))
+        val audio = MediaItem.fromUri("feedmovie://local/$token/$length.wav")
+        return MergingMediaSource(original, movies.createMediaSource(audio))
+    }
 
     fun hls(item: MediaItem, keys: List<StreamKey>): MediaSource {
         if (keys.isEmpty()) return direct.createMediaSource(item)

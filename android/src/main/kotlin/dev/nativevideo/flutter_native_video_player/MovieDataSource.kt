@@ -29,12 +29,13 @@ internal class MovieDataSource(private val channel: MethodChannel) : BaseDataSou
         transferInitializing(dataSpec)
         val uri = dataSpec.uri
         val path = uri.pathSegments
-        if (uri.scheme != "feedmovie" || path.size != 2) throw IOException("Invalid movie")
+        if (uri.scheme != "feedmovie" || uri.host != "local" || path.size != 2 ||
+            path[1].substringAfterLast('.') !in setOf("mp4", "wav")) throw IOException("Invalid movie")
         token = path[0].toLongOrNull() ?: throw IOException("Invalid token")
-        end = path[1].removeSuffix(".mp4").toLongOrNull() ?: throw IOException("Invalid size")
+        end = path[1].substringBeforeLast('.').toLongOrNull() ?: throw IOException("Invalid size")
         offset = dataSpec.position
-        if (offset > end) throw IOException("Invalid movie offset")
-        if (dataSpec.length != C.LENGTH_UNSET.toLong()) end = minOf(end, offset + dataSpec.length)
+        if (end <= 0 || offset !in 0L..end) throw IOException("Invalid movie offset")
+        if (dataSpec.length != C.LENGTH_UNSET.toLong()) end = offset + minOf(end - offset, dataSpec.length)
         opened = uri
         transferStarted(dataSpec)
         return end - offset

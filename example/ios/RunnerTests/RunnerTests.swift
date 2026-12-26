@@ -5,6 +5,74 @@ import XCTest
 @testable import flutter_native_video_player
 
 final class RunnerTests: XCTestCase {
+    func testAVCSizeCorrectionRequiresOneMatchingUnprotectedSampleTable() throws {
+        func box(_ type: String, _ data: Data) -> Data {
+            var count = UInt32(8 + data.count).bigEndian
+            return withUnsafeBytes(of: &count) { Data($0) } + Data(type.utf8) + data
+        }
+        let config = Data([1, 66, 0, 31, 255])
+        let size = CGSize(width: 710, height: 1100)
+        var entry = Data(repeating: 0, count: 78)
+        entry.replaceSubrange(24..<28, with: [2, 198, 4, 76])
+        let description = box("avc1", entry + box("avcC", config))
+        let table = box("stsd", Data([0, 0, 0, 0, 0, 0, 0, 1]) + description)
+        let track = box("trak", box("mdia", box("minf", box("stbl", table))))
+        let movie = box("moov", track)
+        let offset = try XCTUnwrap(LocalMP4File.dimensionOffset(movie, config: config, size: size))
+        XCTAssertEqual(movie[offset..<(offset + 4)], Data([2, 198, 4, 76]))
+        XCTAssertNil(LocalMP4File.dimensionOffset(movie, config: Data([1]), size: size))
+        XCTAssertNil(LocalMP4File.dimensionOffset(movie, config: config, size: .zero))
+        for invalid in [box("moov", track + track), box("moov", box("mvex", Data()) + track),
+                        box("moov", box("pssh", Data()) + track), box("moov", box("free", track)),
+                        Data(movie.dropLast())] {
+            XCTAssertNil(LocalMP4File.dimensionOffset(invalid, config: config, size: size))
+        }
+    }
+
+    func testOffsetInAVCAndHEVCParameterSets() {
+        // Generated 720 by 1104 inputs, with ten columns and four rows
+        // of padding before the picture. The HEVC record contains escapes.
+        let avc: [UInt8] = [0x67, 0x42, 0xc0, 0x1f, 0xda, 0x02, 0xd0, 0x22, 0xf3, 0x5f, 1, 16]
+        let hevc: [UInt8] = [
+            0x42, 1, 1, 1, 0x60, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3,
+            0, 0x5d, 0xa0, 5, 0xa2, 0, 0x45, 0x19, 0xaf, 0x96
+        ]
+        for (bytes, isAVC) in [(avc, true), (hevc, false)] {
+            XCTAssertEqual(SPSWindow.read(bytes, avc: isAVC)?.coded, CGSize(width: 720, height: 1104))
+            XCTAssertEqual(SPSWindow.read(bytes, avc: isAVC)?.rect,
+                           CGRect(x: 10, y: 4, width: 710, height: 1100))
+            for n in 0...6 {
+                XCTAssertNil(SPSWindow.read(Array(bytes.prefix(n)), avc: isAVC))
+            }
+            XCTAssertNil(SPSWindow.read([UInt8](repeating: 0, count: 128), avc: isAVC))
+        }
+    }
+
+    func testPictureCropOnlyAppliesToPaddedOutput() throws {
+        let encoded = CGSize(width: 720, height: 1104)
+        let visible = CGRect(x: 0, y: 0, width: 706, height: 1096)
+        let picture = try XCTUnwrap(PictureAperture(encoded: encoded, visible: visible, pixelAspect: 1))
+        XCTAssertEqual(picture.aspect, 706.0 / 1096, accuracy: 0.00001)
+        let rect = try XCTUnwrap(picture.crop(buffer: encoded))
+        XCTAssertEqual(rect[0], 0)
+        XCTAssertEqual(rect[1], 0)
+        XCTAssertLessThan(rect[2], 706.0 / 720)
+        XCTAssertLessThan(rect[3], 1096.0 / 1104)
+        XCTAssertNil(picture.crop(buffer: visible.size))
+        let horizontal = try XCTUnwrap(picture.crop(buffer: CGSize(width: 720, height: 1096)))
+        XCTAssertEqual(horizontal, [0, 0, rect[2], 1])
+        let vertical = try XCTUnwrap(picture.crop(buffer: CGSize(width: 706, height: 1104)))
+        XCTAssertEqual(vertical, [0, 0, 1, rect[3]])
+        XCTAssertNil(picture.crop(buffer: CGSize(width: 1280, height: 720)))
+        XCTAssertNil(PictureAperture(encoded: encoded, visible: .zero, pixelAspect: 1))
+        XCTAssertNil(PictureAperture(encoded: encoded, visible: visible, pixelAspect: .nan))
+        XCTAssertNil(PictureAperture(encoded: encoded, visible: visible.offsetBy(dx: 32, dy: 0), pixelAspect: 1))
+        let bottomPadding = CGRect(x: 0, y: 8, width: 706, height: 1096)
+        XCTAssertEqual(PictureAperture.fromBuffer(encoded, clean: bottomPadding)?.visible, visible)
+        XCTAssertNil(PictureAperture.fromBuffer(encoded, clean: CGRect(origin: .zero, size: encoded)))
+        XCTAssertNil(PictureAperture.fromBuffer(encoded, clean: .zero))
+    }
+
     @MainActor
     func testPausedPictureOnlyWakesForItsOwnPendingOutput() {
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)

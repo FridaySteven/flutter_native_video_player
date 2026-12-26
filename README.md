@@ -2,7 +2,7 @@
 
 A reusable short-video feed for Flutter on Android and iOS. Flutter owns scrolling, posters, controls and layout. Kotlin and Swift own playback, buffering, decoding and textures. There is no backend service in this project.
 
-The [Luma player app](https://github.com/FridaySteven/luma_player) uses this plugin and the [optional compatibility adapter](packages/feed_video_compat) for local movies. For a short-video feed, start with the [example app](example/README.md).
+The [Luma player app](https://github.com/FridaySteven/luma_player) uses this plugin and the [optional compatibility adapter](packages/feed_video_compat) for local movies. For a short-video feed, start with the [example app](example/README.md). See [local movie verification](docs/local-movies.md) for the new 4K, edge, audio and format checks.
 
 See the [example feed](example/lib/main.dart), [Flutter controls](example/lib/controls.dart), [controller verification](docs/controller-tests.md), [virtual-device results](docs/playback-results.md), [continuous feed measurements](docs/adaptive-playback.csv), [rendered picture checks](docs/rendered-output.csv) and [isolated original and copy measurements](docs/playback-results.csv).
 
@@ -177,7 +177,7 @@ For small H.264 clips, Android can keep one hardware decoder through changes bet
 | | Android | iOS |
 |---|---|---|
 | Playback | Kotlin and Media3 ExoPlayer 1.11.2 | Swift and [AVPlayer](https://developer.apple.com/documentation/avfoundation/avplayer) |
-| Output | Flutter surface producer | AVPlayerItemVideoOutput and a shared display link |
+| Output | Flutter SurfaceTexture with the Android buffer transform | AVPlayerItemVideoOutput and a shared display link |
 | Preload | [Media3 preload manager](https://developer.android.com/media/media3/exoplayer/preloading-media/preloadmanager/manage-play) with bounded compressed sample ranges | AVURLAsset inspection, one speculative HTTP transfer and optional preroll |
 | Progressive HTTP | 96 MiB LRU for recognized progressive URLs, keyed by full URI | Short complete files up to 6 MiB each within the active window |
 | Adaptive | [HLS and DASH](https://developer.android.com/media/media3/exoplayer/supported-formats) | [HLS](https://developer.apple.com/streaming/). Provide an HLS alternative for DASH |
@@ -189,7 +189,9 @@ Use versioned URLs for replaceable media. Android's disk cache can retain bytes 
 
 Treat the [media_kit format list](https://github.com/media-kit/media-kit) as a reference when choosing test cases. A video codec and its container are separate compatibility decisions. For example, the iOS simulator opened the H.264 track from an MKV after the adapter copied it into MP4. [Media3 uses the platform's decoders by default](https://developer.android.com/media/media3/exoplayer/supported-formats). The [measurements](docs/playback-results.md) apply to the named virtual targets and specific files.
 
-The native player tries the original unless a compatibility copy is already available. Android disables selection beyond reported renderer capabilities. On constrained devices and emulators it checks [AV1 bit depth](https://aomediacodec.github.io/av1-isobmff/) before admitting software decoding. iOS checks playability and video tracks before opening progressive media. Native capabilities, memory and thermal conditions still vary.
+The native player tries the original unless a compatibility copy is already available. Android prefers fully supported tracks. If none qualify, the active player can try hardware for clear AVC, HEVC, VP9 or AV1 up to 4096 × 2304 in either orientation at up to 60 fps or an unspecified rate. The decoder must still support the profile and picture size. [Media3 distinguishes functional support from performance](https://developer.android.com/reference/androidx/media3/exoplayer/mediacodec/MediaCodecInfo). Standby players never take this extra step. On constrained devices and emulators the player checks [AV1 bit depth](https://aomediacodec.github.io/av1-isobmff/) before admitting software decoding. iOS checks playability and video tracks before opening progressive media.
+
+Android uses the [SurfaceTexture transform](https://developer.android.com/reference/android/graphics/SurfaceTexture#getTransformMatrix(float%5B%5D)) to keep padding outside the sampled picture. On iOS the plugin checks the clean aperture and AVC or HEVC parameter sets against the decoded dimensions. Only padded buffers receive a texture crop. Use `NativeVideoSurface` for automatic cropping or read `controller.sourceRectFor(frame)` before rotation if drawing your own texture.
 
 Above 1920 × 1088 pixels, the player estimates space for eight decoded 8-bit 4:2:0 frames before allocating video resources. Android checks [available RAM above the system low-memory threshold](https://developer.android.com/reference/android/app/ActivityManager.MemoryInfo). iOS checks [per-app memory headroom](https://developer.apple.com/documentation/os/os_proc_available_memory) and reserves another 64 MiB. On the simulator only, a missing per-app limit uses free and inactive host memory for this check. That estimate cannot authorize a second player. Actual decoder memory varies. On `FeedFailure.memoryPressure`, the controller skips automatic retry and local conversion. Supply an existing lighter alternate or continue swiping.
 
@@ -203,24 +205,32 @@ Once a remote clip is showing frames, a rebuffer can trigger a fresh attempt aft
 
 For a paused seek on iOS, the texture requests the picture at the completed item time. Some local HEVC streams need reference pictures from an earlier group of frames. If AVPlayer keeps returning a stale picture, the slot can prime the same player once from up to eight frames earlier. It displays only the requested picture and restores the exact paused time. A later seek, output replacement or selection change revokes the request. If the display link goes idle, AVFoundation can wake it for a late picture.
 
-On Android, the emulator's `c2.goldfish.hevc.decoder` can corrupt colors after a seek when the width is not divisible by 16. Only that decoder and width combination triggers a codec restart on seek.
+For progressive MPEG-TS, Android searches up to 2 MiB for clock references. When seeking a local transport stream it can read up to three seconds before the target to recover dependent pictures. The rendering clock stays at the requested position.
+
+The Android emulator can corrupt colors on HEVC seeks or stall on H.264 seeks when a padded input dimension differs from the unaligned output dimension. Only the affected Goldfish decoders restart for those seeks. The emulator can choose another supported system decoder for a verified left or top crop or unaligned UHD AVC up to 30 fps. A subsequent ordinary clip can return to the hardware path. These decoder choices are specific to Goldfish.
 
 A stalled or frozen active stream can get one fresh single-player retry. A dead Android codec service bypasses the identical retry. If playback never produced a frame and another source is available, the controller can switch directly. A terminal network failure can resume once on reconnection. Sustained drops shed preloads before a lower-cost source is considered. A bad clip eventually reports a typed `FeedFailure` and releases its slot. Swiping away cancels pending recovery.
 
 If Media3 [times out while releasing a player](https://developer.android.com/reference/androidx/media3/exoplayer/ExoTimeoutException), the plugin avoids the last configured video decoder for 30 seconds on that Flutter engine. Named C2 and OMX decoders from the same provider can share a service, so the pause applies to that provider's video decoders. A different native decoder may still play the original. The pool disables standby and preview decoding during this interval. Audio selection is unchanged. The list holds at most four recent failures.
 
-For supported short files, the [optional local adapter](packages/feed_video_compat/README.md) can copy compatible H.264 or HEVC video into MP4 when the original container is rejected. If that fails or the codec itself causes trouble, it can create a smaller temporary MP4. The original is retained. Conversion takes time and changes quality. The core player never requires FFmpeg. Virtual testing cannot guarantee instantaneous startup, all codecs, native-resolution 8K, HDR color accuracy or crash-free operation on every device.
+For local file URIs in a short feed, the [optional adapter](packages/feed_video_compat/README.md) can use the on-demand paths below within its shorter budgets. It waits for a rejection before indexing a feed file. Bundled assets, permitted downloads and remaining unsupported layouts can use a temporary MP4. The original is retained. Conversion takes time and changes quality. The core player never requires FFmpeg. Virtual testing cannot guarantee instantaneous startup, all codecs, native-resolution 8K, HDR color accuracy or crash-free operation on every device.
 
 ## Local movies
 
 The default `FeedPlaybackMode.feed` keeps the existing short-clip limits and adaptive pool. For a movie library, select `FeedPlaybackMode.movie` and pass a [movie adapter](packages/feed_video_compat/README.md). The controller admits one active player and sends at most one neighbour for compressed preloading. The host can listen to `controller.preparation` to display the current step and progress. Leaving the selection revokes that job and its late callbacks.
 
-Playback starts with the original. After a native rejection, a `FeedStreamingCompatibility` adapter can provide a seekable MP4 byte stream from the local file. The optional adapter supports legacy level-zero HEVC with 5.1 AC-3 in Matroska. The video stays at source quality and audio is downmixed on demand to 48 kHz stereo PCM. `controller.isStreamingMovie` distinguishes this route from a completed copy. Media3 and AVFoundation request bounded ranges directly from the selection owner. No network listener or transcoder is required in the core plugin.
+Playback starts with the original. After a native rejection the [optional adapter](packages/feed_video_compat/README.md) can repair mismatched MP4 labels, expose indexed Matroska video as MP4, supply a replacement soundtrack or convert short sections of unsupported video as needed. Media3 and AVFoundation request bounded ranges from the selection owner. The core plugin has no network listener or transcoder dependency.
 
-Other rejected containers can still use the temporary stream copy or software fallback. Missing audio differs from a present, undecodable track. Movie mode requests one audio repair for the latter and keeps a playable picture if that repair fails. Inspect `FeedPlayback.audioUnsupported` and `audioSelected` separately. A service crash skips the same bitstream, and memory pressure prevents conversion.
+| Controller flag | What is playing |
+|---|---|
+| `isStreamingMovie` | An on-demand local stream. This includes both routes below and original-quality container repairs. |
+| `isStreamingAudio` | The adapter supplies short sections of stereo PCM alongside the original compressed video, either inside a virtual MP4 or as a separate WAV on Android. |
+| `isStreamingSoftware` | The adapter is decoding and re-encoding short sections at up to 854 pixels on the long edge and 30 fps. Supported HDR inputs are tone-mapped to SDR on this route. |
+
+If native and indexed playback both fail, the adapter prefers a compatible container rewrite for clips up to 45 seconds and 64 MiB. Beyond either limit it tries on-demand video first when eligible and enabled. Other layouts can still need a completed stream copy or software conversion. Missing audio differs from a present, undecodable track. Movie mode requests one audio repair when sound is enabled and keeps a playable picture if that repair fails. Inspect `FeedPlayback.audioUnsupported` and `audioSelected` separately. A service crash skips the same bitstream, and memory pressure prevents conversion.
 
 An app can turn off video conversion with `adapter.allowSoftwareVideo = false` while keeping stream copy and audio repair. A slow but playable movie keeps its current decoder when there is no allowed lighter source. Handle `FeedFailure.storage`, `FeedFailure.thermal` and `FeedFailure.memoryPressure` separately so a temporary resource shortage does not appear as an unsupported format.
 
 ## Verify
 
-See [the harness guide](example/README.md) for setup, generated media, test thresholds and emulator-only commands. The reports distinguish native playback, degraded playback, rejected inputs and explicitly prepared files.
+See [the harness guide](example/README.md) and [local movie verification](docs/local-movies.md) for setup, public samples, generated media, test thresholds and virtual-device commands. The reports distinguish native playback, degraded playback, rejected inputs and explicitly prepared files.

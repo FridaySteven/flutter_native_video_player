@@ -20,11 +20,13 @@ import 'package:flutter_native_video_player/flutter_native_video_player.dart';
 
 import 'src/matroska.dart';
 import 'src/movie_files.dart';
+import 'src/movie_fragments.dart';
 import 'src/movie_plan.dart';
 
 part 'src/movie_job.dart';
 part 'src/movie_stream.dart';
 part 'src/movie_replay_cache.dart';
+part 'src/movie_windows.dart';
 
 /// Converts eligible finite short files into a temporary MP4, off the UI
 /// thread. Network fetches are disabled unless the host provides [download].
@@ -120,12 +122,12 @@ DownloadClip httpsClipDownloader({required Set<Uri> allowedOrigins}) {
 }
 
 class LocalVideoCompatibility
-    implements FeedStreamingCompatibility, FeedPreloadCompatibility {
+    implements FeedWindowedCompatibility, FeedPreloadCompatibility {
   LocalVideoCompatibility({
     this.download,
     this.maxInputPixels = 4096 * 2304,
-    this.maxInputBytes = 64 * 1024 * 1024,
-    this.maxSeconds = 45,
+    this.maxInputBytes = MoviePlan.shortClipBytes,
+    this.maxSeconds = MoviePlan.shortClipSeconds,
   }) : _movie = false,
        replayCache = null,
        allowSoftwareVideo = true {
@@ -184,6 +186,16 @@ class LocalVideoCompatibility
 
   LocalMovieStream? _opening;
   LocalMovieStream? _active;
+  _WindowedMovie? _software;
+  int _revision = 0;
+
+  /// Includes windows generated again after a distant seek.
+  int get softwareWindows => _software?.windows ?? 0;
+  @override
+  bool get hasWindowedAudio => _software?.plan.audioOnly == true;
+  int? get softwareFps =>
+      _software?.plan.audioOnly == false ? _software?.plan.windowFps : null;
+  bool get toneMapped => _software?.plan.toneMap ?? false;
   LocalMovieStream? get activeMovie =>
       _active?.closed == false ? _active : null;
 
@@ -214,18 +226,61 @@ class LocalVideoCompatibility
     _index = null;
     _indexed = null;
     _active?.close();
+    if (stream._soundBytes > 0) {
+      // Only a rejected original reaches this point. A speculative index
+      // never claims the audio decoder or allocates a scratch file.
+      final wav = await _openWindows(source, MovieRecovery.audio);
+      if (_closed ||
+          stream.closed ||
+          wav == null ||
+          (wav.length - 44 - stream._soundBytes).abs() > 500 * 192) {
+        stream.close();
+        wav?.close();
+        return null;
+      }
+      stream._sound = wav;
+    }
     return _active = stream;
   }
 
+  @override
+  Future<FeedMovieStream?> openMovieWindows(
+    Uri source, {
+    required MovieRecovery recovery,
+  }) => _openWindows(source, recovery);
+
+  @override
+  Future<FeedMovieStream?> repairMovieLabels(
+    Uri source, {
+    required bool missingAudio,
+  }) async {
+    if (_closed || !_localFile(source)) {
+      return null;
+    }
+    final revision = _revision;
+    final result = await MovieLabels.inspect(
+      File.fromUri(source),
+      maxInputBytes,
+      maxSeconds: maxSeconds,
+      maxPixels: maxInputPixels,
+      missingAudio: missingAudio,
+      preferHvc1: Platform.isIOS,
+      openSound: missingAudio && Platform.isIOS
+          ? () async {
+              if (_closed || revision != _revision) return null;
+              return _openWindows(source, MovieRecovery.audio);
+            }
+          : null,
+    );
+    if (_closed) {
+      result?.close();
+      return null;
+    }
+    return result;
+  }
+
   Future<LocalMovieStream?> _inspect(Uri source) async {
-    if (!_movie ||
-        _closed ||
-        source.scheme != 'file' ||
-        source.host.isNotEmpty ||
-        !source.path.startsWith('/') ||
-        source.hasQuery ||
-        source.hasFragment ||
-        !source.path.toLowerCase().endsWith('.mkv')) {
+    if (_closed || !_localFile(source)) {
       return null;
     }
     final stream = _opening = LocalMovieStream._();
@@ -237,8 +292,21 @@ class LocalVideoCompatibility
           stat.type != FileSystemEntityType.file ||
           stat.size <= 0 ||
           stat.size > maxInputBytes ||
-          stat.size > 512 * 1024 * 1024) {
+          stat.size > MatroskaMovie.maxSourceBytes) {
         return null;
+      }
+      // After rejection, trust the EBML signature even under a wrong suffix.
+      // Do not spawn a worker for other containers.
+      final header = await file.open();
+      try {
+        final bytes = await header.read(4);
+        if (stream.closed ||
+            bytes.length != 4 ||
+            ByteData.sublistView(bytes).getUint32(0) != 0x1a45dfa3) {
+          return null;
+        }
+      } finally {
+        await header.close();
       }
       final budget = await FeedResourceBudget.current().timeout(
         const Duration(seconds: 5),
@@ -326,12 +394,7 @@ class LocalVideoCompatibility
     void Function(FeedPreparation)? onProgress,
   }) async {
     if (_closed) return null;
-    if (_movie &&
-        (source.scheme != 'file' ||
-            source.host.isNotEmpty ||
-            !source.path.startsWith('/') ||
-            source.hasQuery ||
-            source.hasFragment)) {
+    if (_movie && !_localFile(source)) {
       return null;
     }
     final existing = cached(source);
@@ -382,30 +445,24 @@ class LocalVideoCompatibility
       } else {
         return null;
       }
-      if (job.cancelled || await file.length() > maxInputBytes) return null;
+      final inputBytes = await file.length();
+      if (job.cancelled || inputBytes > maxInputBytes) return null;
       final inputArgs = _inputArgs(file);
       // Never pass a restrictive -max_pixels to FFprobe. When the input
       // exceeds it, FFmpegKit 8 on Android can abort inside native cleanup.
       // Check dimensions here before opening a bounded conversion job.
       final metadata = await job.probe(inputArgs);
       if (job.cancelled || metadata == null) return null;
-      final streams = (metadata['streams'] as List?)?.whereType<Map>();
-      final video = streams
-          ?.where((s) => s['codec_type'] == 'video')
-          .firstOrNull;
-      if (video == null) return null;
-      final width = video['width'] as int? ?? 0;
-      final height = video['height'] as int? ?? 0;
-      final seconds = double.tryParse('${metadata['format']?['duration']}');
-      if (seconds == null ||
-          !seconds.isFinite ||
-          seconds <= 0 ||
-          seconds > maxSeconds ||
-          width <= 0 ||
-          height <= 0 ||
-          width * height > maxInputPixels) {
-        return null;
-      }
+      final plan = MoviePlan.inspect(
+        metadata,
+        inputBytes: inputBytes,
+        maxSeconds: maxSeconds,
+        maxPixels: maxInputPixels,
+        apple: Platform.isIOS,
+        audioOnly: false,
+      );
+      if (plan == null) return null;
+      final video = plan.video;
       final base = [
         '-nostdin',
         '-v',
@@ -417,7 +474,7 @@ class LocalVideoCompatibility
         '$maxInputPixels',
         ...inputArgs,
         '-map',
-        '0:v:0',
+        '0:${video['index']}',
         '-map',
         '0:a:0?',
         '-map_metadata',
@@ -427,7 +484,7 @@ class LocalVideoCompatibility
       ];
       final finish = ['-t', '$maxSeconds', '-movflags', '+faststart'];
       const aac = ['-c:a', 'aac', '-ac', '2', '-b:a', '96k'];
-      final container = metadata['format']?['format_name'];
+      final container = plan.container;
       final codec = video['codec_name'];
       final canCopy =
           allowRemux &&
@@ -437,9 +494,7 @@ class LocalVideoCompatibility
       var out = File('${folder.path}/remuxed.mp4');
       var completed = false;
       if (canCopy) {
-        final audio = streams!
-            .where((s) => s['codec_type'] == 'audio')
-            .firstOrNull;
+        final audio = plan.audio.firstOrNull;
         completed = await job.encode([
           ...base,
           '-c:v',
@@ -459,11 +514,14 @@ class LocalVideoCompatibility
         if (!completed && await out.exists()) await out.delete();
       }
       if (!completed) {
+        if (!allowSoftwareVideo || !plan.canEncode && !plan.toneMap) {
+          return null;
+        }
         out = File('${folder.path}/playable.mp4');
         completed = await job.encode([
           ...base,
           '-vf',
-          "fps=30,scale=w='min(854,iw)':h='min(854,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1",
+          plan.shortClipFilter,
           '-pix_fmt',
           'yuv420p',
           '-c:v',
@@ -503,6 +561,7 @@ class LocalVideoCompatibility
 
   @override
   void cancel() {
+    _revision++;
     _indexed = null;
     _index = null;
     _opening?.close();
@@ -534,6 +593,7 @@ class LocalVideoCompatibility
 
   @override
   void trim({Uri? keep}) {
+    _software?.trim();
     replayCache?.clear();
     _played = null;
     for (final key in _files.keys.toList()) {
@@ -547,6 +607,7 @@ class LocalVideoCompatibility
     _closed = true;
     cancel();
     _active?.close();
+    _software?.close();
     for (final source in _files.keys.toList()) {
       final output = _files[source]!;
       final signature = _sources[source];
@@ -596,10 +657,13 @@ class _Job {
   Future<Map<String, dynamic>?> probe(List<String> input) async {
     if (cancelled) return null;
     final session = await FFprobeSession.create([
+      // FFmpegKit combines diagnostics and JSON in getOutput(). A usable
+      // stream may report a bad DV timecode or a stale RealMedia index.
+      // Require a successful exit and valid metadata, without mixing logs in.
       '-v',
-      'error',
+      'quiet',
       '-show_entries',
-      'stream=index,codec_type,codec_name,pix_fmt,width,height,level,color_transfer,channels,avg_frame_rate:stream_disposition=attached_pic:format=duration,format_name',
+      'stream=index,codec_type,codec_name,pix_fmt,width,height,level,color_transfer,color_primaries,color_space,channels,avg_frame_rate:stream_disposition=attached_pic:format=duration,format_name',
       '-of',
       'json',
       ...input,

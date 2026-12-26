@@ -2,6 +2,7 @@ package dev.nativevideo.flutter_native_video_player
 
 import android.app.ActivityManager
 import android.content.Context
+import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import androidx.media3.common.ColorInfo
@@ -9,6 +10,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
@@ -27,7 +29,8 @@ internal class PictureMemoryException : IOException("Insufficient room for large
 internal class CodecAdmission(
     private val context: Context, constrained: Boolean, val cooldown: DecoderCooldown
 ) : MediaCodecSelector {
-    private val conservative = constrained || Build.HARDWARE in setOf("ranchu", "goldfish")
+    val emulator = Build.HARDWARE in setOf("ranchu", "goldfish")
+    private val conservative = constrained || emulator
     private val activity = context.getSystemService(ActivityManager::class.java)
     @Volatile var paired = false
 
@@ -70,6 +73,40 @@ internal class CodecAdmission(
             getDecoderInfos(MimeTypes.VIDEO_AV1, false, false)
                 .any { it.hardwareAccelerated && it.isFormatSupported(context, format) }
         } catch (_: Exception) { false }
+    }
+
+    fun canTryHardware(format: Format, codec: MediaCodecInfo): Boolean =
+        codec.hardwareAccelerated && !codec.secure && format.drmInitData == null &&
+            PlaybackPolicy.mayTryHardware(format.sampleMimeType, format.width, format.height, format.frameRate) &&
+            codec.isFormatFunctionallySupported(context, format) &&
+            codec.isVideoSizeAndRateSupported(format.width, format.height, Format.NO_VALUE.toDouble())
+
+    fun canTryHardware(format: Format): Boolean {
+        val mime = format.sampleMimeType ?: return false
+        return try {
+            getDecoderInfos(mime, false, false).any { canTryHardware(format, it) }
+        } catch (_: Exception) { false }
+    }
+
+    fun needsAlternative(format: Format): Boolean =
+        format.drmInitData == null &&
+            (PlaybackPolicy.croppedUhdAvc(format.sampleMimeType, format.width, format.height, format.frameRate) ||
+                OffsetCrop.present(format.sampleMimeType, format.initializationData))
+
+    fun candidates(format: Format, decoders: List<MediaCodecInfo>): List<MediaCodecInfo> {
+        // Goldfish crops at (0, 0) even when the SPS specifies a left/top
+        // offset. It has already discarded the opposite edge by the time
+        // the texture arrives. Use a supported alternative for this case.
+        if (decoders.any { OffsetCrop.affected(it.name) } && needsAlternative(format)) {
+            val supported = decoders.filter {
+                !OffsetCrop.affected(it.name) && it.isFormatSupported(context, format)
+            }
+            if (supported.isNotEmpty()) return supported
+        }
+        if (decoders.any { it.isFormatSupported(context, format) }) return decoders
+        // An optimistic selection must not fall through to an unrelated
+        // software codec if the hardware fails to configure.
+        return decoders.filter { canTryHardware(format, it) }
     }
 
     // A scaled thumbnail can still require a full-size image decode. Avoid
@@ -153,11 +190,42 @@ internal class FeedVideoRenderer(builder: Builder, private val admission: CodecA
         private set
     private var reopenOnSeek = false
 
+    override fun onOutputFormatChanged(format: Format, mediaFormat: MediaFormat?) {
+        super.onOutputFormatChanged(format, mediaFormat)
+        if (mediaFormat != null && mediaFormat.containsKey(MediaFormat.KEY_WIDTH)) {
+            val outputHeight = if (mediaFormat.containsKey(MediaFormat.KEY_HEIGHT))
+                mediaFormat.getInteger(MediaFormat.KEY_HEIGHT) else format.height
+            reopenOnSeek = PlaybackPolicy.reopenOnSeek(
+                codecInfo?.name ?: return, format.width, mediaFormat.getInteger(MediaFormat.KEY_WIDTH),
+                format.height, outputHeight)
+        }
+    }
+
+    override fun getDecoderInfos(
+        mediaCodecSelector: MediaCodecSelector, format: Format, requiresSecureDecoder: Boolean
+    ): List<MediaCodecInfo> {
+        val normal = super.getDecoderInfos(mediaCodecSelector, format, requiresSecureDecoder)
+        return if (requiresSecureDecoder) normal else admission.candidates(format, normal)
+    }
+
+    override fun canReuseCodec(
+        codecInfo: MediaCodecInfo, oldFormat: Format, newFormat: Format, isAdaptiveFormatChange: Boolean
+    ): DecoderReuseEvaluation {
+        // Re-evaluate in both directions so one problematic clip cannot
+        // leave normal feed videos on the software decoder.
+        if ((OffsetCrop.affected(codecInfo.name) ||
+                admission.emulator && !codecInfo.hardwareAccelerated) &&
+            admission.needsAlternative(newFormat) != admission.needsAlternative(oldFormat)) {
+            return DecoderReuseEvaluation(codecInfo.name, oldFormat, newFormat,
+                DecoderReuseEvaluation.REUSE_RESULT_NO, DecoderReuseEvaluation.DISCARD_REASON_WORKAROUND)
+        }
+        return super.canReuseCodec(codecInfo, oldFormat, newFormat, isAdaptiveFormatChange)
+    }
+
     override fun onPositionReset(positionUs: Long, joining: Boolean, resetToKeyframe: Boolean) {
-        // This component can reuse the wrong chroma stride after a flush.
-        // Recreate only its non-aligned HEVC pictures, on the renderer
-        // thread. The native surface, audio clock and media item stay owned
-        // by the same slot. Never allocate the replacement before release.
+        // Recreate only affected emulator decoders on the renderer thread.
+        // The native surface, audio clock and media item stay with this slot.
+        // Never allocate the replacement before release.
         val reopen = resetToKeyframe && reopenOnSeek && codecInfo != null
         if (reopen) releaseCodec()
         super.onPositionReset(positionUs, joining, resetToKeyframe)

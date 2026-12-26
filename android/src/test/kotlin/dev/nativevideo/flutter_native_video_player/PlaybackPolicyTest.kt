@@ -4,12 +4,76 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackPolicyTest {
-    @Test fun onlyTheAffectedHevcRendererIsReopenedForUnalignedVideo() {
+    @Test fun croppedUhdAvcExcludesAlignedPicturesAndHighFrameRates() {
+        for (fps in listOf(-1f, 24f, 29.97f, 30f)) {
+            assertTrue(PlaybackPolicy.croppedUhdAvc("video/avc", 3840, 1714, fps))
+            assertTrue(PlaybackPolicy.croppedUhdAvc("video/avc", 1714, 3840, fps))
+        }
+        assertFalse(PlaybackPolicy.croppedUhdAvc("video/avc", 3840, 2160, 24f))
+        assertFalse(PlaybackPolicy.croppedUhdAvc("video/avc", 3840, 1714, 60f))
+        assertFalse(PlaybackPolicy.croppedUhdAvc("video/avc", 1920, 1080, 24f))
+        assertFalse(PlaybackPolicy.croppedUhdAvc("video/avc", 3840, -1, -1f))
+        assertFalse(PlaybackPolicy.croppedUhdAvc("video/hevc", 3840, 1714, 24f))
+    }
+
+    @Test fun transportSeeksKeepTheInitialResetAndBoundTheLeadIn() {
+        assertEquals(0L, PlaybackPolicy.transportSearchUs(0))
+        assertEquals(1L, PlaybackPolicy.transportSearchUs(720_000))
+        assertEquals(1L, PlaybackPolicy.transportSearchUs(3_000_000))
+        assertEquals(9_349_000L, PlaybackPolicy.transportSearchUs(12_349_000))
+    }
+
+    @Test fun shiftedFramesAreDistinctFromRightAndBottomPadding() {
+        fun sps(bytes: String) = ("00000001" + bytes).chunked(2)
+            .map { it.toInt(16).toByte() }.toByteArray()
+        val avc = sps("6742c01fda02d022f35f0110")
+        val hevc = sps("42010101600000030090000003000003005da005a2004519af96")
+        assertTrue(OffsetCrop.affected("c2.goldfish.h264.decoder"))
+        assertTrue(OffsetCrop.affected("c2.goldfish.hevc.decoder"))
+        assertFalse(OffsetCrop.affected("OMX.qcom.video.decoder.avc"))
+        assertFalse(OffsetCrop.affected("c2.qti.hevc.decoder"))
+        assertTrue(OffsetCrop.present("video/avc", listOf(avc)))
+        assertTrue(OffsetCrop.present("video/hevc", listOf(sps("40010c01ff") + hevc)))
+        assertFalse(OffsetCrop.present("video/avc", listOf(sps("6742c01fda02d022f8897011"))))
+        assertFalse(OffsetCrop.present("video/hevc", listOf(hevc.copyOf(12))))
+        assertFalse(OffsetCrop.present("video/avc", listOf(avc.copyOf(9))))
+        assertFalse(OffsetCrop.present("video/av01", listOf(avc)))
+    }
+
+    @Test fun optimisticHardwareSelectionOnlyAdmitsKnownVideoWithinFourK() {
+        fun trial(width: Int, height: Int, fps: Float, mime: String? = "video/avc") =
+            PlaybackPolicy.mayTryHardware(mime, width, height, fps)
+        for (mime in listOf("video/avc", "video/hevc", "video/x-vnd.on2.vp9", "video/av01")) {
+            assertTrue(trial(3840, 2160, 59.94f, mime))
+            assertTrue(trial(2160, 3840, 60f, mime))
+        }
+        assertTrue(trial(4096, 2160, -1f))
+        assertFalse(trial(7680, 4320, 30f))
+        assertFalse(trial(3000, 3000, 30f))
+        assertFalse(trial(1920, 0, 30f))
+        assertFalse(trial(-1, -1, 30f))
+        assertFalse(trial(1920, 1080, 30f, "audio/aac"))
+        assertFalse(trial(1920, 1080, 30f, null))
+        for (fps in listOf(Float.NaN, Float.POSITIVE_INFINITY, -2f, 0f, 120f)) {
+            assertFalse(trial(3840, 2160, fps))
+        }
+    }
+
+    @Test fun reopenOnlyTheAffectedEmulatorDecoderAndPictureOnSeek() {
         assertTrue(PlaybackPolicy.reopenOnSeek("c2.goldfish.hevc.decoder", 1720))
-        assertFalse(PlaybackPolicy.reopenOnSeek("c2.goldfish.hevc.decoder", 1920))
+        assertTrue(PlaybackPolicy.reopenOnSeek("c2.goldfish.hevc.decoder", 1920))
+        assertTrue(PlaybackPolicy.reopenOnSeek("c2.goldfish.hevc.decoder", 3840))
+        assertFalse(PlaybackPolicy.reopenOnSeek("c2.qti.hevc.decoder", 1920))
         assertFalse(PlaybackPolicy.reopenOnSeek("c2.goldfish.hevc.decoder", -1))
         assertFalse(PlaybackPolicy.reopenOnSeek("c2.android.hevc.decoder", 1720))
         assertFalse(PlaybackPolicy.reopenOnSeek("c2.goldfish.h264.decoder", 1720))
+        assertTrue(PlaybackPolicy.reopenOnSeek("c2.goldfish.h264.decoder", 720, 718))
+        assertTrue(PlaybackPolicy.reopenOnSeek("c2.goldfish.h264.decoder", 706, 706, 1104, 1096))
+        assertFalse(PlaybackPolicy.reopenOnSeek("c2.goldfish.h264.decoder", 706, 706, 1096, 1096))
+        assertFalse(PlaybackPolicy.reopenOnSeek("c2.qti.avc.decoder", 706, 706, 1104, 1096))
+        assertTrue(PlaybackPolicy.reopenOnSeek("c2.goldfish.hevc.decoder", 720, 710))
+        assertFalse(PlaybackPolicy.reopenOnSeek("c2.goldfish.h264.decoder", 720, 704))
+        assertFalse(PlaybackPolicy.reopenOnSeek("OMX.qcom.video.decoder.avc", 720, 718))
     }
 
     @Test fun knownInvalidHevcLevelsAreRejectedBeforeCodecAllocation() {
@@ -161,9 +225,6 @@ class PlaybackPolicyTest {
         }
         assertEquals(640, PlaybackPolicy.displayWidth(720, 8f / 9))
         assertEquals(0, PlaybackPolicy.displayWidth(-1, 1f))
-        assertEquals(0, PlaybackPolicy.rotation(null))
-        assertEquals(0, PlaybackPolicy.rotation(45))
-        assertEquals(270, PlaybackPolicy.rotation(270))
     }
 
     @Test fun av1AdmissionChecksMp4AndWebmWithoutTrustingConflictingMetadata() {

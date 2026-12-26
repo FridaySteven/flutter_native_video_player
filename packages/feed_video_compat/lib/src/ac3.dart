@@ -46,8 +46,44 @@ void _check(bool ok) {
   if (!ok) throw const FormatException('Unsupported AC-3 audio');
 }
 
+/// Limit virtual PCM to independent six-block frames. The layout and clock
+/// must stay constant because the player can request any byte range first.
+({int rate, int channels}) ac3Layout(
+  Uint8List header, {
+  required bool enhanced,
+}) {
+  _check(header.length >= 7 && header[0] == 11 && header[1] == 119);
+  final bsid = header[5] >> 3;
+  final rate = header[4] >> 6;
+  _check(rate <= 1);
+  final int mode;
+  final bool lfe;
+  if (enhanced) {
+    _check(
+      bsid > 10 &&
+          bsid <= 16 &&
+          header[2] >> 3 == 0 &&
+          header[4] & 0x30 == 0x30,
+    );
+    mode = header[4] >> 1 & 7;
+    lfe = header[4] & 1 != 0;
+  } else {
+    _check(bsid <= 8);
+    mode = header[6] >> 5;
+    final bit = switch (mode) {
+      1 => 4,
+      2 => 2,
+      7 => 0,
+      _ => throw const FormatException(),
+    };
+    lfe = header[6] & (1 << bit) != 0;
+  }
+  _check(mode == 7 && lfe || (mode == 1 || mode == 2) && !lfe);
+  return (rate: rate == 0 ? 48000 : 44100, channels: mode == 7 ? 6 : mode);
+}
+
 /// One decoder per movie worker. No FFmpeg command sessions, intermediate
-/// files or cross-thread pointers. Only complete 48 kHz AC-3 frames enter.
+/// files or cross-thread pointers.
 class Ac3Decoder {
   static const samples = 1536;
   static const bytes = samples * 4;
@@ -94,9 +130,17 @@ class Ac3Decoder {
         'av_packet_unref',
       );
 
-  Ac3Decoder._();
+  final int rate;
+  final int channels;
+  final bool enhanced;
 
-  factory Ac3Decoder() {
+  Ac3Decoder._(this.rate, this.channels, this.enhanced);
+
+  factory Ac3Decoder({
+    required int rate,
+    required int channels,
+    required bool enhanced,
+  }) {
     for (final (lib, name, expected) in [
       (_codec, 'avcodec', 62),
       (_util, 'avutil', 60),
@@ -110,7 +154,7 @@ class Ac3Decoder {
             expected,
       );
     }
-    final decoder = Ac3Decoder._();
+    final decoder = Ac3Decoder._(rate, channels, enhanced);
     try {
       decoder._init();
       return decoder;
@@ -126,7 +170,9 @@ class Ac3Decoder {
           _Handle Function(Pointer<Utf8>),
           _Handle Function(Pointer<Utf8>)
         >('avcodec_find_decoder_by_name');
-    final codec = find('ac3'.toNativeUtf8(allocator: arena));
+    final codec = find(
+      (enhanced ? 'eac3' : 'ac3').toNativeUtf8(allocator: arena),
+    );
     _check(codec != nullptr);
     _context.value = _codec
         .lookupFunction<_Handle Function(_Handle), _Handle Function(_Handle)>(
@@ -170,13 +216,15 @@ class Ac3Decoder {
           >('avcodec_open2')(_context.value, codec, nullptr) >=
           0,
     );
+    final input = switch (channels) {
+      1 => 'mono',
+      2 => 'stereo',
+      6 => '5.1(side)',
+      _ => throw const FormatException(),
+    };
     for (final side in ['in', 'out']) {
-      option(
-        _swr.value,
-        '${side}_chlayout',
-        side == 'in' ? '5.1(side)' : 'stereo',
-      );
-      option(_swr.value, '${side}_sample_rate', '48000');
+      option(_swr.value, '${side}_chlayout', side == 'in' ? input : 'stereo');
+      option(_swr.value, '${side}_sample_rate', '$rate');
       option(_swr.value, '${side}_sample_fmt', side == 'in' ? 'fltp' : 's16');
     }
     _check(
@@ -192,10 +240,8 @@ class Ac3Decoder {
       !_closed &&
           input.length >= 7 &&
           input.length <= 3840 &&
-          input[0] == 11 &&
-          input[1] == 119 &&
-          input[4] >> 6 == 0 &&
-          input[5] >> 3 <= 8,
+          ac3Layout(input, enhanced: enhanced) ==
+              (rate: rate, channels: channels),
     );
     final packet = _packet.value;
     _check(_new(packet, input.length) == 0);
@@ -216,14 +262,11 @@ class Ac3Decoder {
       f.samples == samples &&
           f.format == 8 &&
           f.planes != nullptr &&
-          f.data[0] != nullptr &&
-          f.data[1] != nullptr &&
-          f.data[2] != nullptr &&
-          f.data[3] != nullptr &&
-          f.data[4] != nullptr &&
-          f.data[5] != nullptr &&
-          f.data[6] == nullptr,
+          f.data[channels] == nullptr,
     );
+    for (var i = 0; i < channels; i++) {
+      _check(f.data[i] != nullptr);
+    }
     if (output == null) return;
     _check(_convert(_swr.value, _out, samples, f.planes, samples) == samples);
     output.setRange(offset, offset + bytes, _out.value.asTypedList(bytes));

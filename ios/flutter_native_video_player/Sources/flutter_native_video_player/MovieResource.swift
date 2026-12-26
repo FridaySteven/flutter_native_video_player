@@ -7,13 +7,14 @@ extension URL {
 
 /// AVFoundation may discard a request as soon as a seek supersedes it.
 /// Respond in bounded pages on the delegate queue, checking ownership
-/// again when the Dart worker completes. The asset owns this delegate.
+/// again when the reader completes. The asset owns this delegate.
 final class MovieResource: NSObject, AVAssetResourceLoaderDelegate {
-    private let channel: FlutterMethodChannel
-    private let token: Int64
+    private typealias Reader = (Int64, Int, @escaping (Data?) -> Void) -> Void
+    private var read: Reader?
     private let length: Int64
     private var cancelled = false
     weak var item: AVPlayerItem?
+    var hasPicture = false
     // AVFoundation probes the sample tables and sparse subtitle tracks
     // repeatedly. Keep only the first four pages for this asset.
     private var prefix: [Int64: Data] = [:]
@@ -25,13 +26,29 @@ final class MovieResource: NSObject, AVAssetResourceLoaderDelegate {
               let id = Int64(url.pathComponents[1]),
               let size = Int64(url.deletingPathExtension().lastPathComponent),
               size > 0 else { return nil }
-        self.channel = channel
-        token = id
         length = size
+        read = { offset, count, completion in
+            let args = ["token": id, "offset": offset, "count": Int64(count)]
+            channel.invokeMethod("movieRead", arguments: args) { reply in
+                completion((reply as? FlutterStandardTypedData)?.data)
+            }
+        }
+    }
+
+    init(file: LocalMP4File) {
+        length = file.length
+        let queue = DispatchQueue(label: "nativevideo.avc", qos: .userInitiated)
+        read = { offset, count, completion in
+            queue.async {
+                let page = file.read(offset, count)
+                DispatchQueue.main.async { completion(page) }
+            }
+        }
     }
 
     func cancel() {
         cancelled = true
+        read = nil
         prefix.removeAll()
     }
 
@@ -70,10 +87,10 @@ final class MovieResource: NSObject, AVAssetResourceLoaderDelegate {
             start + min(length - start, Int64(data.requestedLength))
         let position = data.currentOffset
         guard position < end else { request.finishLoading(); return }
-        // A sequential request may extend to EOF. Let AVPlayer fill a
-        // short buffer, then follow its playback clock, including pauses.
-        // A new seek gets its own immediate reads independently.
-        if data.currentOffset - start >= 1024 * 1024, let item {
+        // AVFoundation can report the whole timeline as buffered from the
+        // index alone. Never throttle an explicit frame range, or the first
+        // picture after opening or seeking. UHD keyframes can exceed 1 MiB.
+        if hasPicture, end == length, position - start >= 1024 * 1024, let item {
             let now = item.currentTime().seconds
             if item.loadedTimeRanges.contains(where: {
                 let range = $0.timeRangeValue
@@ -99,17 +116,16 @@ final class MovieResource: NSObject, AVAssetResourceLoaderDelegate {
             supply(request)
             return
         }
-        let args = ["token": token, "offset": offset, "count": count]
-        channel.invokeMethod("movieRead", arguments: args) { [weak self] reply in
+        read?(offset, Int(count)) { [weak self] page in
             guard let self, !self.cancelled, !request.isCancelled, !request.isFinished else { return }
-            guard let bytes = reply as? FlutterStandardTypedData, bytes.data.count == count else {
+            guard let page, page.count == count else {
                 request.finishLoading(with: URLError(.cannotDecodeContentData))
                 return
             }
             if metadata {
-                self.prefix[offset] = bytes.data
+                self.prefix[offset] = page
             } else {
-                data.respond(with: bytes.data)
+                data.respond(with: page)
             }
             self.supply(request)
         }

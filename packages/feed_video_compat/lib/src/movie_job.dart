@@ -1,21 +1,49 @@
 part of '../feed_video_compat.dart';
 
-List<String> _inputArgs(File file) => [
+bool _localFile(Uri source) =>
+    source.scheme == 'file' &&
+    source.host.isEmpty &&
+    source.path.startsWith('/') &&
+    !source.hasQuery &&
+    !source.hasFragment;
+
+List<String> _inputArgs(File file, {int threads = 1}) => [
   '-protocol_whitelist',
   'file',
   '-format_whitelist',
-  'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,mpeg,ogg,avi,flv,asf',
+  'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,mpeg,ogg,avi,flv,asf,rm,dv,mxf',
   '-threads',
-  '1',
+  '$threads',
   '-i',
   file.path,
 ];
 
 (int, DateTime) _signature(FileStat stat) => (stat.size, stat.modified);
 
-extension _MovieJob on LocalVideoCompatibility {
+extension _MovieBudget on _Job {
   static const _reserveBytes = 192 * 1024 * 1024;
+  Future<bool> hasRoom(int estimate, {int memory = 0}) async {
+    try {
+      final resources = await FeedResourceBudget.current().timeout(
+        const Duration(seconds: 5),
+      );
+      if (cancelled) return false;
+      if (resources.hot) {
+        limit = FeedFailure.thermal;
+      } else if (resources.constrained ||
+          (resources.availableMemory ?? memory) < memory) {
+        limit = FeedFailure.memoryPressure;
+      } else if (resources.freeBytes <= estimate + _reserveBytes) {
+        limit = FeedFailure.storage;
+      }
+      return limit == null;
+    } on Exception {
+      return false;
+    }
+  }
+}
 
+extension _MovieJob on LocalVideoCompatibility {
   Future<Uri?> _runMovie(
     _Job job,
     Uri source,
@@ -29,25 +57,6 @@ extension _MovieJob on LocalVideoCompatibility {
     Timer? monitor;
     var committed = false;
     var checking = false;
-    Future<bool> hasRoom(int estimate, {int memory = 0}) async {
-      try {
-        final resources = await FeedResourceBudget.current().timeout(
-          const Duration(seconds: 5),
-        );
-        if (job.cancelled) return false;
-        if (resources.hot) {
-          job.limit = FeedFailure.thermal;
-        } else if (resources.constrained ||
-            (resources.availableMemory ?? memory) < memory) {
-          job.limit = FeedFailure.memoryPressure;
-        } else if (resources.freeBytes <= estimate + _reserveBytes) {
-          job.limit = FeedFailure.storage;
-        }
-        return job.limit == null;
-      } on Exception {
-        return false;
-      }
-    }
 
     try {
       final file = File.fromUri(source);
@@ -56,7 +65,7 @@ extension _MovieJob on LocalVideoCompatibility {
           stat.size <= 0 ||
           stat.size > maxInputBytes ||
           job.cancelled ||
-          !await hasRoom(0)) {
+          !await job.hasRoom(0)) {
         return null;
       }
       final input = _inputArgs(file);
@@ -78,7 +87,7 @@ extension _MovieJob on LocalVideoCompatibility {
       monitor = Timer.periodic(const Duration(seconds: 3), (_) async {
         if (checking || job.cancelled) return;
         checking = true;
-        if (!await hasRoom(0)) job.cancel();
+        if (!await job.hasRoom(0)) job.cancel();
         checking = false;
       });
       for (final copy in [
@@ -87,7 +96,7 @@ extension _MovieJob on LocalVideoCompatibility {
       ]) {
         if (job.cancelled ||
             _closed ||
-            !await hasRoom(
+            !await job.hasRoom(
               plan.outputLimit(copy),
               memory: plan.memoryLimit(copy),
             )) {

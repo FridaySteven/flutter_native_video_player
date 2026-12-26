@@ -53,6 +53,133 @@ List<String> args(MoviePlan plan, {bool copy = true}) => plan.arguments(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('large and long movies can start without a complete remux', () {
+    MoviePlan source(int bytes, int seconds) {
+      final metadata = fixture(
+        codec: 'h264',
+        audio: 'aac',
+        duration: '$seconds',
+      );
+      metadata['format']['format_name'] = 'mpegts';
+      metadata['streams'] = (metadata['streams'] as List).take(2).toList();
+      return MoviePlan.inspect(
+        metadata,
+        inputBytes: bytes,
+        maxSeconds: 600,
+        maxPixels: 4096 * 2304,
+        apple: true,
+        audioOnly: false,
+      )!;
+    }
+
+    expect(source(64 * 1024 * 1024, 45).preferRemux, isTrue);
+    expect(source(64 * 1024 * 1024 + 1, 30).preferRemux, isFalse);
+    final long = source(8000000, 60);
+    expect(long.preferRemux, isFalse);
+    expect(long.canRemux, isTrue);
+    final command = long.windowArguments(
+      ['-i', '/movie'],
+      '/scratch',
+      startMs: 10000,
+      durationMs: 2000,
+      maxPixels: 4096 * 2304,
+      byteLimit: 1572864,
+    );
+    expect(
+      command,
+      containsAllInOrder([
+        '-copyts',
+        '-start_at_zero',
+        '-ss',
+        '7.000',
+        '-i',
+        '/movie',
+      ]),
+    );
+    expect(
+      command[command.indexOf('-vf') + 1],
+      startsWith('trim=start=10.000,setpts=PTS-10.000/TB,'),
+    );
+    expect(
+      command[command.indexOf('-af') + 1],
+      startsWith('atrim=start=10.000,asetpts=PTS-10.000/TB,'),
+    );
+  });
+
+  test(
+    'audio windows never map video or rely on the name of the source file',
+    () {
+      final sound = plan(fixture(), audioOnly: true)!;
+      final args = sound.windowArguments(
+        ['-i', '/file with spaces.mp4'],
+        '/scratch',
+        maxPixels: 4096 * 2304,
+        startMs: 180000,
+        durationMs: 3000,
+        byteLimit: 1572864,
+      );
+      expect(
+        args,
+        containsAllInOrder([
+          '-ss',
+          '180.000',
+          '-i',
+          '/file with spaces.mp4',
+          '-map',
+          '0:a:0',
+          '-vn',
+          '-t',
+          '3.000',
+          '-c:a',
+          'pcm_s16le',
+          '-f',
+          's16le',
+          '-fs',
+          '1572864',
+        ]),
+      );
+      expect(args, isNot(contains('-c:v')));
+      expect(sound.toneMap, isFalse);
+    },
+  );
+
+  test(
+    'HDR software windows require explicit BT.2020 colour and map to SDR',
+    () {
+      for (final transfer in ['smpte2084', 'arib-std-b67']) {
+        final source = fixture(level: 153);
+        final video = source['streams'][0] as Map<String, Object>;
+        video['color_transfer'] = transfer;
+        expect(plan(source)!.toneMap, isFalse);
+        video.addAll({
+          'color_space': 'bt2020nc',
+          'color_primaries': 'bt2020',
+          'pix_fmt': 'yuv420p10le',
+          'avg_frame_rate': '60000/1001',
+        });
+        final movie = plan(source)!;
+        expect(movie.canEncode, isFalse);
+        expect(movie.toneMap, isTrue);
+        expect(movie.windowFps, 30);
+        expect(movie.preferRemux, isFalse);
+        final command = movie.windowArguments(
+          ['-i', '/film'],
+          '/scratch',
+          maxPixels: 4096 * 2304,
+          startMs: 0,
+          durationMs: 2000,
+          byteLimit: 1572864,
+        );
+        final filters = command[command.indexOf('-vf') + 1];
+        expect(movie.shortClipFilter, filters);
+        expect(filters, contains('zscale=transfer=linear'));
+        expect(filters, contains('tonemap=tonemap=hable'));
+        expect(filters, contains('transfer=bt709:matrix=bt709:range=limited'));
+        expect(command.join(' '), contains('write_colr'));
+      }
+    },
+  );
+
   test(
     'movie preparation reports the resource that stopped work before probe',
     () async {
@@ -165,6 +292,7 @@ void main() {
     final movie = plan(source)!;
     expect(movie.codec, 'hevc');
     expect(args(movie), containsAllInOrder(['-map', '0:0']));
+    expect(movie.shortClipFilter, startsWith('fps=30,scale='));
     source['streams'] = [cover];
     expect(plan(source), isNull);
   });

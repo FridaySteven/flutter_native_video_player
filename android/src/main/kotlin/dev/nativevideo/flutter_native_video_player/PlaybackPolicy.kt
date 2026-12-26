@@ -33,8 +33,35 @@ internal class DecoderCooldown(private val nowMs: () -> Long) {
 
 /** Pure guards. Reported concurrent decoder counts are only upper bounds. */
 internal object PlaybackPolicy {
-    fun reopenOnSeek(decoder: String, width: Int) =
-        decoder == "c2.goldfish.hevc.decoder" && width > 0 && width % 16 != 0
+    // Zero is a special reset that skips TsExtractor's position search.
+    fun transportSearchUs(timeUs: Long): Long =
+        if (timeUs <= 0) timeUs else (timeUs - 3_000_000).coerceAtLeast(1L)
+
+    // The decoder must still support the profile and picture size. This only
+    // bounds a last chance when the advertised performance or level falls short.
+    fun mayTryHardware(mime: String?, width: Int, height: Int, fps: Float) =
+        mime in setOf("video/avc", "video/hevc", "video/x-vnd.on2.vp9", "video/av01") &&
+            minOf(width, height) in 1..2304 && maxOf(width, height) <= 4096 &&
+            (fps == -1f || fps > 0 && fps <= 60.1f)
+
+    // Goldfish AVC can play almost every frame of a cropped UHD stream
+    // while its audio clock advances at only three quarters of real time.
+    fun croppedUhdAvc(mime: String?, width: Int, height: Int, fps: Float) =
+        mime == "video/avc" && maxOf(width, height) in 3840..4096 &&
+            minOf(width, height) in 1088..2304 && (width % 16 != 0 || height % 16 != 0) &&
+            (fps == -1f || fps > 0 && fps <= 30.1f)
+
+    // Goldfish HEVC can corrupt chroma after a flush even on 1920 and
+    // 3840-wide content. AVC can stall when only one dimension in the
+    // container was corrected and the decoder still crops the other.
+    fun reopenOnSeek(
+        decoder: String, width: Int, outputWidth: Int = width, height: Int = 0, outputHeight: Int = height
+    ) = when (decoder) {
+        "c2.goldfish.hevc.decoder" -> width > 0 || outputWidth > 0
+        "c2.goldfish.h264.decoder" -> (outputWidth in 1 until width && outputWidth % 16 != 0) ||
+            (outputHeight in 1 until height && outputHeight % 16 != 0)
+        else -> false
+    }
 
     // Legacy encoders can signal general_level_idc=0. An absent codecs
     // string is inconclusive, whereas a declared zero level is invalid.
@@ -110,11 +137,6 @@ internal object PlaybackPolicy {
         if (width <= 0) return 0
         val scaled = width * pixelRatio
         return if (scaled.isFinite() && scaled > 0) scaled.roundToInt().coerceAtLeast(1) else width
-    }
-
-    fun rotation(degrees: Int?) = when (degrees) {
-        90, 180, 270 -> degrees
-        else -> 0
     }
 
     /** The codec string and av1C in WebM may be the only bit-depth evidence.

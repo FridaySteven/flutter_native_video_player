@@ -35,6 +35,21 @@ class NativeVideoSurface extends StatelessWidget {
           ? preview
           : controller.outgoing.value;
       if (frame == null || frame.id != videoId) return child!;
+      final crop = controller.sourceRectFor(frame);
+      Widget texture = Texture(textureId: frame.textureId);
+      if (crop != null) {
+        texture = ClipRect(
+          child: Transform.scale(
+            alignment: Alignment.topLeft,
+            scaleX: 1 / crop.width,
+            scaleY: 1 / crop.height,
+            child: FractionalTranslation(
+              translation: -crop.topLeft,
+              child: texture,
+            ),
+          ),
+        );
+      }
       return ClipRect(
         child: SizedBox.expand(
           child: FittedBox(
@@ -44,7 +59,7 @@ class NativeVideoSurface extends StatelessWidget {
               height: frame.height.toDouble(),
               child: RotatedBox(
                 quarterTurns: frame.rotation ~/ 90,
-                child: Texture(textureId: frame.textureId),
+                child: texture,
               ),
             ),
           ),

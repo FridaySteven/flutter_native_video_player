@@ -464,7 +464,7 @@ final class FeedPool: NSObject {
         }
         if let next = standby, next.first, !next.failed {
             data["prepared"] = next.source?.clip.id
-            data["preview"] = next.state.filter { ["texture", "width", "height", "rotation"].contains($0.key) }
+            data["preview"] = next.state.filter { ["texture", "width", "height", "rotation", "crop"].contains($0.key) }
         }
         emit(data)
     }

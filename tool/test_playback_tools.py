@@ -1,4 +1,5 @@
 """Host-only checks for virtual targeting, staging and playback evidence."""
+import base64
 import json
 from pathlib import Path
 import tempfile
@@ -6,11 +7,56 @@ import unittest
 from unittest.mock import patch
 
 import test_playback as runner
+import test_local_movies as movies
 import playback_report as report
 from playback_report import memory_row
 
 
 class TargetTests(unittest.TestCase):
+    @patch.object(movies, 'target_profile')
+    def test_movie_runner_rejects_incompatible_checks_before_using_an_emulator(self, target):
+        for flags in [['--compare', '--play-through'], ['--fps', '30'], ['--timeline'],
+                      ['--play-through', '--fps', '-1'], ['--expect-rejected', '--compare'],
+                      ['--expect-rejected', '--play-through'], ['--expect-rejected', '--labels'],
+                      ['--seek-ms', '-1'], ['--play-through', '--seek-ms', '500']]:
+            with self.subTest(flags=flags), patch('sys.argv', [
+                    'test_local_movies.py', 'android', 'emulator-5580', *flags]), patch('sys.stderr'):
+                with self.assertRaises(SystemExit):
+                    movies.main()
+        target.assert_not_called()
+
+    @patch.object(movies, 'capture')
+    def test_movie_staging_requires_a_fresh_test_directory_inside_the_example(self, capture):
+        with self.assertRaises(ValueError):
+            movies.stage('android', 'emulator-5580', '../other', [])
+        capture.assert_not_called()
+        capture.return_value = './unexpected/player-lab-abc'
+        with self.assertRaises(ValueError):
+            movies.stage('android', 'emulator-5580', 'player-lab-abc', [])
+
+    @patch('builtins.print')
+    @patch.object(movies.subprocess, 'check_output')
+    def test_transport_stream_reference_starts_at_the_beginning(self, output, _):
+        rgb = bytes([84, 103, 219] * 192)
+        output.return_value = rgb
+        sample = {'at': 12991, 'stage': 'seek', 'rgb': base64.b64encode(rgb)}
+        self.assertTrue(movies.compare_picture('ffmpeg', Path('sample.ts'), sample))
+        args = output.call_args.args[0]
+        self.assertNotIn('-ss', args[:args.index('-i')])
+        self.assertAlmostEqual(float(args[args.index('-ss') + 1]), 12.591)
+
+    @patch('builtins.print')
+    @patch.object(movies.subprocess, 'check_output')
+    def test_movie_colour_comparison_rejects_equal_brightness_with_wrong_chroma(self, output, _):
+        sample = {'at': 1200, 'stage': 'seek', 'rgb': base64.b64encode(bytes([100, 100, 100])*192)}
+        output.return_value = bytes([151, 65, 147])*192
+        self.assertFalse(movies.compare_picture('ffmpeg', Path('video.mp4'), sample))
+        output.return_value += bytes([100, 99, 100])*192
+        self.assertTrue(movies.compare_picture('ffmpeg', Path('video.mp4'), sample))
+        output.return_value = b''
+        with self.assertRaises(RuntimeError):
+            movies.compare_picture('ffmpeg', Path('video.mp4'), sample)
+
     @patch.object(runner, 'capture')
     def test_codec_service_loss_can_be_absent_from_crash_buffer(self, capture):
         loss = "init : Service 'android-hardware-media-c2-goldfish-hal-1-0' (pid 5800) received signal 31"

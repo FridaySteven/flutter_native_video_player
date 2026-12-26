@@ -158,14 +158,46 @@ class StreamingAdapter extends MovieCopy implements FeedStreamingCompatibility {
   }
 }
 
-Future<Object?> movieRead(int selection, int count) async {
+class WindowAdapter extends StreamingAdapter
+    implements FeedWindowedCompatibility {
+  @override
+  bool hasWindowedAudio = false;
+  final repairs = <bool>[];
+  final windows = <MovieRecovery>[];
+  bool preferRemux = false;
+  final labels = Completer<FeedMovieStream?>();
+  final live = Completer<FeedMovieStream?>();
+
+  @override
+  Future<FeedMovieStream?> repairMovieLabels(
+    Uri source, {
+    required bool missingAudio,
+  }) {
+    repairs.add(missingAudio);
+    return labels.future;
+  }
+
+  @override
+  Future<FeedMovieStream?> openMovieWindows(
+    Uri source, {
+    required MovieRecovery recovery,
+  }) {
+    windows.add(recovery);
+    if (recovery == MovieRecovery.repackage && preferRemux) {
+      return Future.value();
+    }
+    return live.future;
+  }
+}
+
+Future<Object?> movieRead(int selection, int count, {int offset = 0}) async {
   Object? result;
   await messenger.handlePlatformMessage(
     channel.name,
     channel.codec.encodeMethodCall(
       MethodCall('movieRead', {
         'token': selection,
-        'offset': 0,
+        'offset': offset,
         'count': count,
       }),
     ),
@@ -201,6 +233,392 @@ void main() {
   });
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
+  testWidgets(
+    'a stalled local opening can switch to software once after a fresh retry',
+    (tester) async {
+      final adapter = WindowAdapter();
+      final player = moviePlayer(adapter);
+      final stream = LiveMovie();
+      adapter.live.complete(stream);
+      await failWith('stalled');
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(activations, hasLength(2));
+      expect(activations.last.arguments['fresh'], isTrue);
+      await failWith('stalled');
+      await tester.pump();
+      expect(adapter.windows, [MovieRecovery.software]);
+      expect(adapter.repairs, isEmpty);
+      expect(adapter.opens, 0);
+      expect(player.isStreamingSoftware, isTrue);
+      player.stop();
+      expect(stream.closed, isTrue);
+    },
+  );
+
+  testWidgets(
+    'a rejected remux gets one software stream and is never resumed',
+    (tester) async {
+      for (final background in [false, true]) {
+        final adapter = WindowAdapter()..preferRemux = true;
+        adapter.labels.complete(null);
+        adapter.opening.complete(null);
+        adapter.output.complete(adapter.repacked);
+        final live = LiveMovie();
+        adapter.live.complete(live);
+        final player = moviePlayer(adapter);
+        await failWith('unsupported');
+        await tester.pump();
+        expect(
+          activations.last.arguments['item']['uri'],
+          adapter.repacked.toString(),
+        );
+        await failWith('unsupported');
+        await tester.pump();
+        expect(player.isStreamingSoftware, isTrue);
+        expect(adapter.windows, [
+          MovieRecovery.repackage,
+          MovieRecovery.software,
+        ]);
+        expect(adapter.requests, [MovieRecovery.repackage]);
+        if (background) {
+          await frame();
+          player.didChangeAppLifecycleState(AppLifecycleState.hidden);
+          player.didChangeAppLifecycleState(AppLifecycleState.resumed);
+          await tester.pump();
+          expect(
+            activations.last.arguments['item']['uri'],
+            'file:///movie-1.mkv',
+          );
+        } else {
+          await failWith('decoder');
+          await tester.pump();
+          expect(
+            activations.last.arguments['item']['uri'],
+            adapter.smaller.toString(),
+          );
+          expect(adapter.requests, [
+            MovieRecovery.repackage,
+            MovieRecovery.software,
+          ]);
+          expect(adapter.windows, hasLength(2));
+        }
+        expect(live.closed, isTrue);
+        player.stop();
+      }
+    },
+  );
+
+  testWidgets(
+    'a rejected index can use one software stream before a complete file',
+    (tester) async {
+      final adapter = WindowAdapter();
+      final index = LiveMovie();
+      final converted = LiveMovie();
+      adapter.labels.complete(null);
+      adapter.opening.complete(index);
+      adapter.live.complete(converted);
+      final player = moviePlayer(adapter);
+      await failWith('unsupported');
+      await tester.pump();
+      expect(player.isStreamingMovie, isTrue);
+      expect(player.isStreamingSoftware, isFalse);
+      await failWith('decoder');
+      await tester.pump();
+      expect(index.closed, isTrue);
+      expect(player.isStreamingSoftware, isTrue);
+      expect(adapter.windows, [MovieRecovery.software]);
+      expect(adapter.requests, isEmpty);
+      await failWith('decoder');
+      adapter.output.complete(null);
+      await tester.pump();
+      expect(converted.closed, isTrue);
+      expect(adapter.opens, 1);
+      expect(adapter.windows, [MovieRecovery.software]);
+      expect(adapter.requests, [MovieRecovery.repackage]);
+      expect(player.value.phase, FeedPhase.failed);
+    },
+  );
+
+  testWidgets(
+    'a playing local 4K movie sheds neighbours without a full conversion',
+    (tester) async {
+      final adapter = WindowAdapter();
+      final player = moviePlayer(adapter);
+      final original = token;
+      await frame();
+      for (var i = 1; i <= 3; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 730)),
+        );
+        await send({
+          'kind': 'state',
+          'phase': 'playing',
+          'texture': 7,
+          'width': 3840,
+          'height': 2160,
+          'frames': i * 20,
+          'dropped': i * 10,
+          'position': i * 730,
+          'players': 1,
+        });
+      }
+      expect(token, original);
+      expect(player.value.isPlaying, isTrue);
+      expect(events.where((e) => e.method == 'trim'), hasLength(1));
+      expect(events.where((e) => e.method == 'release'), isEmpty);
+      expect(adapter.requests, isEmpty);
+      expect(adapter.windows, isEmpty);
+      player.stop();
+    },
+  );
+
+  testWidgets('a muted or trimmed audio inspection cannot reopen the picture', (
+    tester,
+  ) async {
+    for (final trim in [true, false]) {
+      final adapter = WindowAdapter();
+      final player = moviePlayer(adapter);
+      final original = token;
+      await send({
+        'kind': 'state',
+        'phase': 'playing',
+        'texture': 7,
+        'width': 400,
+        'height': 300,
+        'frames': 8,
+        'audioSelected': false,
+      });
+      expect(adapter.repairs, [true]);
+      if (trim) {
+        player.trimMemory();
+      } else {
+        player.mute();
+        player.unmute();
+      }
+      final stale = LiveMovie();
+      adapter.labels.complete(stale);
+      await tester.pump();
+      expect(stale.closed, isTrue);
+      expect(token, original);
+      expect(player.value.hasFrame, isTrue);
+      expect(adapter.requests, isEmpty);
+      player.stop();
+    }
+  });
+  testWidgets(
+    'audio repair is ignored when the native output changes on the same selection',
+    (tester) async {
+      final adapter = WindowAdapter();
+      final player = moviePlayer(adapter);
+      const missing = {
+        'kind': 'state',
+        'phase': 'playing',
+        'texture': 7,
+        'width': 400,
+        'height': 300,
+        'frames': 8,
+        'audioSelected': false,
+      };
+      await send(missing);
+      await send({...missing, 'texture': 9});
+      final old = LiveMovie();
+      adapter.labels.complete(old);
+      await tester.pump();
+      expect(old.closed, isTrue);
+      expect(activations, hasLength(1));
+      expect(player.value.textureId, 9);
+      player.stop();
+    },
+  );
+
+  testWidgets('a missing soundtrack label cannot replace a later selection', (
+    tester,
+  ) async {
+    final adapter = WindowAdapter();
+    final player = moviePlayer(adapter);
+    const state = {
+      'kind': 'state',
+      'phase': 'playing',
+      'texture': 8,
+      'width': 400,
+      'height': 300,
+      'audioSelected': false,
+    };
+    await send(state);
+    await send(state);
+    expect(adapter.repairs, [true]);
+    expect(player.value.hasFrame, isTrue);
+    player.settle(2);
+    final stale = LiveMovie();
+    adapter.labels.complete(stale);
+    await tester.pump();
+    expect(stale.closed, isTrue);
+    expect(player.value.index, 2);
+    expect(adapter.windows, isEmpty);
+    expect(adapter.requests, isEmpty);
+    player.stop();
+  });
+
+  testWidgets(
+    'embedded replacement sound uses the MP4 and a failed repair cannot loop',
+    (tester) async {
+      final adapter = WindowAdapter()..hasWindowedAudio = true;
+      final player = moviePlayer(adapter);
+      final movie = LiveMovie();
+      adapter.labels.complete(movie);
+      const state = {
+        'kind': 'state',
+        'phase': 'playing',
+        'texture': 8,
+        'width': 400,
+        'height': 300,
+        'position': 620,
+        'audioSelected': false,
+      };
+      await send(state);
+      await tester.pump();
+      expect(player.isStreamingAudio, isTrue);
+      expect(player.isStreamingSoftware, isFalse);
+      final args = activations.last.arguments as Map;
+      expect(args['item']['uri'], startsWith('feedmovie://'));
+      expect(args.containsKey('audioBytes'), isFalse);
+      expect(args['position'], 620);
+      await failWith('unsupported');
+      adapter.output.complete(null);
+      await tester.pump();
+      expect(movie.closed, isTrue);
+      expect(adapter.requests, [MovieRecovery.audio]);
+      await send(state);
+      await send({...state, 'audioUnsupported': true});
+      expect(player.isStreamingAudio, isFalse);
+      expect(player.value.hasFrame, isTrue);
+      expect(adapter.repairs, [true]);
+      expect(activations, hasLength(3));
+      player.stop();
+    },
+  );
+  testWidgets(
+    'muted movies can start before audio recovery and keep the video URI',
+    (tester) async {
+      final adapter = WindowAdapter()..allowSoftwareVideo = false;
+      final player = moviePlayer(adapter)..mute();
+      adapter.labels.complete(null);
+      const state = {
+        'kind': 'state',
+        'phase': 'playing',
+        'texture': 8,
+        'width': 3840,
+        'height': 2160,
+        'audioSelected': false,
+        'audioUnsupported': true,
+        'frames': 24,
+        'position': 800,
+      };
+      await send(state);
+      expect(player.value.hasFrame, isTrue);
+      expect(adapter.repairs, isEmpty);
+      player.unmute();
+      await send(state);
+      final audio = LiveMovie();
+      adapter.live.complete(audio);
+      await tester.pump();
+      expect(adapter.windows, [MovieRecovery.audio]);
+      expect(player.isStreamingAudio, isTrue);
+      expect(player.isStreamingSoftware, isFalse);
+      expect(activations.last.arguments['item']['uri'], 'file:///movie-1.mkv');
+      expect(activations.last.arguments['audioBytes'], audio.length);
+      expect(activations.last.arguments['position'], 800);
+      final read = movieRead(token, 8);
+      player.stop();
+      audio.pending.complete(Uint8List(8));
+      await tester.pump();
+      expect(await read, isNull);
+      expect(audio.closed, isTrue);
+      expect(adapter.requests, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'windowed software is gated and revoked before another movie can play',
+    (tester) async {
+      final adapter = WindowAdapter();
+      final player = moviePlayer(adapter);
+      adapter.labels.complete(null);
+      adapter.opening.complete(null);
+      final stream = LiveMovie();
+      adapter.live.complete(stream);
+      await failWith('unsupported');
+      await tester.pump();
+      expect(player.isStreamingSoftware, isTrue);
+      expect(player.isStreamingAudio, isFalse);
+      expect(adapter.windows, [MovieRecovery.repackage]);
+      expect(
+        activations.last.arguments['item']['uri'],
+        'feedmovie://local/$token/1000000.mp4',
+      );
+      expect(activations.last.arguments.containsKey('audioBytes'), isFalse);
+      adapter.allowSoftwareVideo = false;
+      player.settle(2);
+      expect(stream.closed, isTrue);
+      await failWith('unsupported');
+      await tester.pump();
+      expect(adapter.windows, hasLength(1));
+      expect(adapter.requests, [MovieRecovery.repackage]);
+      expect(player.isStreamingSoftware, isFalse);
+      adapter.output.complete(null);
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'crop belongs to each active and held frame, and rejects invalid rectangles',
+    (tester) async {
+      final p = make()..select(0);
+      final ready = {
+        'kind': 'state',
+        'phase': 'playing',
+        'texture': 7,
+        'width': 400,
+        'height': 400,
+        'players': 2,
+        'frames': 3,
+        'crop': [0, 0, .95, .9],
+        'prepared': 'id-1',
+        'preview': {
+          'texture': 8,
+          'width': 640,
+          'height': 360,
+          'crop': [.1, .2, 1, 1],
+        },
+      };
+      await send(ready);
+      expect(
+        p.sourceRectFor(p.surface.value!),
+        const Rect.fromLTRB(0, 0, .95, .9),
+      );
+      p.select(1, scrolling: true);
+      expect(
+        p.sourceRectFor(p.outgoing.value!),
+        const Rect.fromLTRB(0, 0, .95, .9),
+      );
+      expect(
+        p.sourceRectFor(p.preview.value!),
+        const Rect.fromLTRB(.1, .2, 1, 1),
+      );
+      p.settle(1);
+      for (final bad in [
+        [0, 0, 0, 1],
+        [-1, 0, 1, 1],
+        [0, 0, double.nan, 1],
+        [0, 0, 1],
+      ]) {
+        await send({...ready, 'crop': bad});
+        expect(p.sourceRectFor(p.surface.value!), isNull);
+      }
+      p.stop();
+    },
+  );
+
   testWidgets('local streams use bounded reads and revoke stale replies', (
     tester,
   ) async {
@@ -227,6 +645,7 @@ void main() {
     expect(await movieRead(original, 20), isNull);
     expect(await movieRead(token, 262145), isNull);
     expect(await movieRead(token, 0), isNull);
+    expect(await movieRead(token, 16, offset: 0x7fffffffffffffff), isNull);
     expect(live.calls, 0);
     final pending = movieRead(token, 8);
     await tester.pump();

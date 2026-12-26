@@ -2,8 +2,8 @@ part of 'matroska.dart';
 
 // Legacy Main-profile writers left version and level zero, including the
 // parameter sets. Only accept 8-bit 4:2:0, 4-byte lengths and one VPS/SPS/PPS.
-// Level 4 covers the admitted 1080p30 ceiling. Escape each changed RBSP anew.
-Uint8List _repair(Uint8List config) {
+// Select a level for the bounded picture size and rate and re-escape each RBSP.
+Uint8List _repair(Uint8List config, int levelIdc) {
   _require(
     config.length >= 23 &&
         config[0] <= 1 &&
@@ -17,12 +17,14 @@ Uint8List _repair(Uint8List config) {
   );
   final header = config.sublist(0, 23)
     ..[0] = 1
-    ..[12] = 120;
+    ..[12] = levelIdc;
   final out = BytesBuilder();
   var i = 23;
   for (var type = 32; type <= 34; type++) {
+    _require(i + 5 <= config.length);
     _require(config[i++] & 63 == type && config[i++] == 0 && config[i++] == 1);
     final size = config[i++] * 256 + config[i++];
+    _require(size >= 2 && i + size <= config.length);
     final nal = config.sublist(i, i + size);
     i += size;
     _require((nal[0] >> 1) & 63 == type);
@@ -32,12 +34,13 @@ Uint8List _repair(Uint8List config) {
       raw.add(nal[j]);
     }
     if (type == 32) {
+      _require(raw.length >= 4);
       header[21] = (((raw[3] >> 1) & 7) + 1) << 3 | (raw[3] & 1) << 2 | 3;
     }
     if (type != 34) {
       final level = type == 32 ? 17 : 14;
-      _require(raw[level] == 0);
-      raw[level] = 120;
+      _require(raw.length > level && raw[level] == 0);
+      raw[level] = levelIdc;
     }
     final escaped = <int>[];
     var zeros = 0;
@@ -49,6 +52,7 @@ Uint8List _repair(Uint8List config) {
       escaped.add(b);
       zeros = b == 0 ? zeros + 1 : 0;
     }
+    _require(escaped.length <= 65535);
     out.add([
       128 | type,
       0,
@@ -109,7 +113,7 @@ extension _MovieHeader on MatroskaMovie {
     final textData = BytesBuilder();
     final chunks = <int>[];
     final captions = <int>[];
-    final duration = (_video.length * 1000 / _fps).round();
+    final duration = _duration;
     b.box('ftyp', () {
       b.name('isom');
       b.u32(512);
@@ -131,7 +135,10 @@ extension _MovieHeader on MatroskaMovie {
         void Function() samples,
       ) {
         final video = type == 'vide', audio = type == 'soun';
-        final ms = (1000 * length / scale).round();
+        final delay = audio ? (_audioDelayNs * scale / 1e9).round() : 0;
+        final start = video ? _videoStartMs : 0;
+        _require(length > delay);
+        final ms = (1000 * (length - delay) / scale).round();
         b.box('trak', () {
           b.box('tkhd', () {
             b.words([
@@ -140,7 +147,7 @@ extension _MovieHeader on MatroskaMovie {
               0,
               ++id,
               0,
-              ms,
+              ms + start,
               0,
               0,
               video
@@ -154,11 +161,20 @@ extension _MovieHeader on MatroskaMovie {
             b.u32(video ? _width << 16 : 0);
             b.u32(video ? _height << 16 : 0);
           });
-          if (video && _lead > 0) {
+          if (start > 0 || video && _lead > 0 || delay > 0) {
             b.box(
               'edts',
-              () =>
-                  b.box('elst', () => b.words([0, 1, ms, _lead * 1000, 65536])),
+              () => b.box(
+                'elst',
+                () => b.words([
+                  0,
+                  start > 0 ? 2 : 1,
+                  if (start > 0) ...[start, 0xffffffff, 65536],
+                  ms,
+                  video ? _lead : delay,
+                  65536,
+                ]),
+              ),
             );
           }
           b.box('mdia', () {
@@ -211,11 +227,11 @@ extension _MovieHeader on MatroskaMovie {
 
       track(
         'vide',
-        _fps * 1000,
-        _video.length * 1000,
+        _scale,
+        _decodeTime(_video.length),
         'und',
         () {
-          b.box('hvc1', () {
+          b.box(_avc ? 'avc1' : 'hvc1', () {
             b.words([0, 1, 0, 0, 0, 0]);
             b.u16(_width);
             b.u16(_height);
@@ -224,11 +240,20 @@ extension _MovieHeader on MatroskaMovie {
             b.pos += 32;
             b.u16(24);
             b.u16(65535);
-            b.box('hvcC', () => b.bytes(_configuration));
+            b.box(_avc ? 'avcC' : 'hvcC', () => b.bytes(_configuration));
           });
         },
         () {
-          b.box('stts', () => b.words([0, 1, _video.length, 1000]));
+          b.box('stts', () {
+            if (_fps != 0) {
+              b.words([0, 1, _video.length, _tick]);
+            } else {
+              b.words([0, _video.length]);
+              for (var i = 0; i < _video.length; i++) {
+                b.words([1, _decodeTime(i + 1) - _decodeTime(i)]);
+              }
+            }
+          });
           b.box('stss', () {
             b.words([0, _sync.length]);
             b.words(_sync);
@@ -237,7 +262,7 @@ extension _MovieHeader on MatroskaMovie {
             b.words([0, _pts.length]);
             for (var i = 0; i < _pts.length; i++) {
               b.u32(1);
-              b.u32((_pts[i] - i + _lead) * 1000);
+              b.u32(_pts[i] - _decodeTime(i) + _lead);
             }
           });
           b.box('stsc', () => b.words([0, 1, 1, 1, 1]));
@@ -250,36 +275,79 @@ extension _MovieHeader on MatroskaMovie {
           offsets(_video);
         },
       );
-      final samples = _packets * Ac3Decoder.samples;
-      track(
-        'soun',
-        48000,
-        samples,
-        _audioLanguage,
-        () {
-          b.box('sowt', () {
-            b.words([0, 1, 0, 0, 2 << 16 | 16, 0, 48000 << 16]);
-            b.box('chan', () => b.words([0, 101 << 16 | 2, 0, 0]));
-          });
-        },
-        () {
-          b.box('stts', () => b.words([0, 1, samples, 1]));
-          b.box('stsc', () {
-            b.u32(0);
-            final count = b.pos;
-            b.u32(0);
-            var entries = 0;
-            for (var i = 0; i < _audio.length; i++) {
-              if (i > 0 && _audio[i].frames == _audio[i - 1].frames) continue;
-              entries++;
-              b.words([i + 1, _audio[i].frames * Ac3Decoder.samples, 1]);
-            }
-            b.data.setUint32(count, entries);
-          });
-          b.box('stsz', () => b.words([0, 4, samples]));
-          offsets(_audio);
-        },
-      );
+      final samples = _packets * _samples;
+      final aac = _aac;
+      if (aac != null) {
+        track(
+          'soun',
+          _rate,
+          samples,
+          _audioLanguage,
+          () {
+            b.box('mp4a', () {
+              b.words([0, 1, 0, 0, _channels << 16 | 16, 0, _rate << 16]);
+              b.box('esds', () {
+                b.u32(0);
+                // MPEG-4 ES, DecoderConfig, AudioSpecificConfig and SLConfig.
+                b.bytes([
+                  3,
+                  23 + aac.length,
+                  0,
+                  2,
+                  0,
+                  4,
+                  15 + aac.length,
+                  0x40,
+                  0x15,
+                ]);
+                b.bytes(List.filled(11, 0));
+                b.bytes([5, aac.length, ...aac, 6, 1, 2]);
+              });
+            });
+          },
+          () {
+            b.box('stts', () => b.words([0, 1, _packets, _samples]));
+            b.box('stsc', () => b.words([0, 1, 1, 1, 1]));
+            b.box('stsz', () {
+              b.words([0, 0, _audio.length]);
+              for (final packet in _audio) {
+                b.u32(packet.size);
+              }
+            });
+            offsets(_audio);
+          },
+        );
+      } else if (_audio.isNotEmpty) {
+        track(
+          'soun',
+          _rate,
+          samples,
+          _audioLanguage,
+          () {
+            b.box('sowt', () {
+              b.words([0, 1, 0, 0, 2 << 16 | 16, 0, _rate << 16]);
+              b.box('chan', () => b.words([0, 101 << 16 | 2, 0, 0]));
+            });
+          },
+          () {
+            b.box('stts', () => b.words([0, 1, samples, 1]));
+            b.box('stsc', () {
+              b.u32(0);
+              final count = b.pos;
+              b.u32(0);
+              var entries = 0;
+              for (var i = 0; i < _audio.length; i++) {
+                if (i > 0 && _audio[i].frames == _audio[i - 1].frames) continue;
+                entries++;
+                b.words([i + 1, _audio[i].frames * _samples, 1]);
+              }
+              b.data.setUint32(count, entries);
+            });
+            b.box('stsz', () => b.words([0, 4, samples]));
+            offsets(_audio);
+          },
+        );
+      }
       // Keep sparse timed text together so a seek doesn't fetch or decode
       // intervening sound just to find a subtitle from minutes earlier.
       for (final text in _text.values) {

@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Android tries a compatible hardware decoder when a stream exceeds its published level or performance rating. The active player can open more 4K60 originals while retaining profile, size, memory, and standby checks.
+- Android now samples the decoder's crop and rotation through SurfaceTexture. iOS reconciles AVC and HEVC parameter sets with the container and clips padded textures before rotation.
+- The local movie adapter repairs inconsistent MP4 labels, supports additional Matroska layouts up to 4K60, and supplies short sections of software-decoded movies on demand. Both platforms can replace certain unsupported soundtracks while playing the original picture.
+- Added real-file, edge-pixel, audio, seek, cancellation, and sustained playback checks. See [the verification notes](docs/local-movies.md).
+
 - Added seekable local movie streams to Media3 and AVFoundation. The optional adapter indexes compatible legacy HEVC Matroska movies and decodes 5.1 AC-3 on demand without preparing a movie file.
 
 - Added opt-in local movie playback with one native player, cancellable preparation progress, audio recovery and a bounded replay cache in the optional adapter.

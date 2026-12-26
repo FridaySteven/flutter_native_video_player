@@ -45,6 +45,20 @@ An equivalent FFmpeg on PATH also works with `python3 tool/generate_fixtures.py 
 
 For the four 10-bit PQ and HLG patterns, the generator sets BT.2020 and transfer characteristics after pixel conversion, then checks the first decoded picture with FFmpeg. These are tests of playback with HDR metadata. They do not establish display brightness, tone mapping or HDR color accuracy. The runner checks the SHA-256 of each generated file against the manifest before the matrix runs. The report also compares the logged input IDs against that manifest. If the inputs change, rerun the affected matrices and output checks before rebuilding the report.
 
+## Check local files and decoder edges
+
+The [local movie runner](../tool/test_local_movies.py) stages files outside the bundle and verifies playback, audio, presentation time, seeking and subsequent recovery. See the [public cases and results](../docs/local-movies.md). Use the FFmpeg executable from the fixture setup and an explicit Android emulator or a booted iOS simulator UUID.
+
+```sh
+python3 tool/test_local_movies.py android "$EMULATOR" --edges --originals --ffmpeg "$FFMPEG"
+python3 tool/test_local_movies.py ios "$SIMULATOR" --labels --no-copies --no-software --require-audio
+python3 tool/test_local_movies.py android "$EMULATOR" --soundtracks --no-copies --play-through --require-audio --ffmpeg "$FFMPEG"
+```
+
+For the edge test, the encoded buffer has green and black strips outside the intended crop. A white border must remain visible around a blue centre both before and after seeking. The label test changes container identifiers in disposable copies of a bundled AVC/AAC clip. The soundtrack test requires the generated matrix. It changes audio while retaining compressed video and includes a Matroska file named as MP4. The optional `--allow-8k` switch raises the local runner's input pixel budget for that run only.
+
+The [per-file measurements](../docs/local-movies.csv) separate direct playback from the local movie recovery paths. Use `--timeline` with `--play-through` to track elapsed time and buffered position each second. Use `--seek-ms` with `--compare` to check a particular point in a video.
+
 ## Run on virtual devices
 
 Set `EMULATOR` to the serial of a running AVD, for example `emulator-5580`, and `SIMULATOR` to a booted simulator UUID from `xcrun simctl list devices booted`. The runner checks the AVD with a targeted `adb -s` call. It also compares Android crash entries and codec service deaths logged by `init` against the starting logs after each test. Run one platform at a time to reduce contention.

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data' show Endian;
 
 import 'package:feed_video_compat/feed_video_compat.dart';
 import 'package:flutter/material.dart';
@@ -12,6 +13,195 @@ import 'support.dart';
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+  testWidgets(
+    'local feed recovery respects the short-clip budget and a new page',
+    (tester) async {
+      final dir = await Directory.systemTemp.createTemp('feed-file-');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File('${dir.path}/a video.ogv');
+      final original = Uint8List.sublistView(
+        await rootBundle.load('assets/legacy.ogv'),
+      );
+      await file.writeAsBytes(original);
+      final small = LocalVideoCompatibility(maxSeconds: 1);
+      addTearDown(small.dispose);
+      expect(
+        await small.openMovieWindows(
+          file.uri,
+          recovery: MovieRecovery.software,
+        ),
+        isNull,
+      );
+      final adapter = LocalVideoCompatibility();
+      final player = FeedPlayerController(
+        videos: [
+          FeedVideo(id: 'local', uri: file.uri),
+          FeedVideo.asset('next', 'assets/portrait.mp4'),
+        ],
+        compatibility: adapter,
+      )..setVolume(.001);
+      addTearDown(player.dispose);
+      await tester.pumpWidget(surface(player));
+      player.settle(0);
+      await moving(tester, player, 0);
+      expect(player.isStreamingSoftware, isTrue);
+      expect(player.value.playerCount, 1);
+      expect(adapter.cached(file.uri), isNull);
+      player.settle(1);
+      await moving(tester, player, 1);
+      expect(player.isStreamingMovie, isFalse);
+      expect(adapter.softwareWindows, 0);
+      // A host may still explicitly prepare a reusable file for later.
+      final output = await adapter.prepare(file.uri);
+      expect(output, isNotNull);
+      expect(output, isNot(file.uri));
+      adapter.trim();
+      await waitFor(tester, player, (_) => !File.fromUri(output!).existsSync());
+      expect(await file.readAsBytes(), original);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+  testWidgets('window reads, cancellation and audio-only recovery', (
+    tester,
+  ) async {
+    final dir = await Directory.systemTemp.createTemp('windowed-movie-');
+    addTearDown(() => dir.delete(recursive: true));
+    final file = File('${dir.path}/movie.ogv');
+    final source = await rootBundle.load('assets/legacy.ogv');
+    final bytes = Uint8List.sublistView(source);
+    await file.writeAsBytes(bytes);
+    final adapter = LocalVideoCompatibility.movie(allowSoftwareVideo: false);
+    addTearDown(adapter.dispose);
+    Future<FeedMovieStream?> open() =>
+        adapter.openMovieWindows(file.uri, recovery: MovieRecovery.software);
+    expect(await open(), isNull);
+    if (Platform.isAndroid || Platform.isIOS) {
+      final sound = (await adapter.openMovieWindows(
+        file.uri,
+        recovery: MovieRecovery.audio,
+      ))!;
+      final header = (await sound.read(0, 44))!;
+      expect(String.fromCharCodes(header.take(4)), 'RIFF');
+      final pcm = ByteData.sublistView((await sound.read(44, 48000))!);
+      var peak = 0;
+      for (var i = 0; i < pcm.lengthInBytes; i += 2) {
+        final level = pcm.getInt16(i, Endian.little).abs();
+        if (level > peak) peak = level;
+      }
+      expect(peak, greaterThan(20));
+      sound.close();
+      expect(await sound.read(0, 44), isNull);
+    }
+    adapter.allowSoftwareVideo = true;
+    final movie = (await open())!;
+    expect(adapter.softwareWindows, 1);
+    expect(await movie.read(-1, 4), isNull);
+    expect(await movie.read(0, 262145), isNull);
+    final start = (await movie.read(0, 4096))!;
+    expect(String.fromCharCodes(start.sublist(4, 8)), 'ftyp');
+    expect(await movie.read(movie.length - 256, 256), hasLength(256));
+    expect(adapter.softwareWindows, 2);
+    expect(await movie.read(0, 4096), start);
+    final pending = movie.read(movie.length ~/ 2, 512);
+    movie.close();
+    expect(await pending, isNull);
+    expect(await movie.read(0, 256), isNull);
+    expect(adapter.cached(file.uri), isNull);
+    final lateOpen = open();
+    adapter.cancel();
+    expect(await lateOpen, isNull);
+    expect(await file.readAsBytes(), bytes);
+    logCase('MOVIE_WINDOWS', {'readAhead': 1, 'tail': true, 'cancelled': true});
+  });
+
+  testWidgets(
+    'audio windows retain the reference tone across a boundary and a seek',
+    (tester) async {
+      final dir = await Directory.systemTemp.createTemp('windowed-sound-');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File('${dir.path}/clock.mp4');
+      // This bundled clip has one second of video and 18 seconds of 240 Hz
+      // audio. The replacement must follow the sound even beyond the picture.
+      await file.writeAsBytes(
+        Uint8List.sublistView(
+          await rootBundle.load('assets/stopped-picture.mp4'),
+        ),
+      );
+      final adapter = LocalVideoCompatibility.movie(allowSoftwareVideo: false);
+      addTearDown(adapter.dispose);
+      final stream = (await adapter.openMovieWindows(
+        file.uri,
+        recovery: MovieRecovery.audio,
+      ))!;
+      expect(adapter.hasWindowedAudio, isTrue);
+      expect(adapter.softwareWindows, 1);
+      final cycles = <int>[];
+      for (final startMs in [450, 15600, 2900]) {
+        final pcm = ByteData.sublistView(
+          (await stream.read(44 + startMs * 192, 200 * 192))!,
+        );
+        var negative = false;
+        var count = 0;
+        for (var at = 0; at < pcm.lengthInBytes; at += 4) {
+          final level = pcm.getInt16(at, Endian.little);
+          if (level < -10) negative = true;
+          if (negative && level > 10) {
+            count++;
+            negative = false;
+          }
+        }
+        // 240 Hz for 200 ms, allowing rounding and encoder priming.
+        cycles.add(count);
+        expect(count, inInclusiveRange(46, 50), reason: 'at ${startMs}ms');
+      }
+      expect(adapter.softwareWindows, 3);
+      expect(adapter.cached(file.uri), isNull);
+      logCase('MOVIE_TONE', {
+        'cycles': cycles,
+        'windows': adapter.softwareWindows,
+      });
+      stream.close();
+      expect(adapter.hasWindowedAudio, isFalse);
+    },
+  );
+
+  testWidgets(
+    'a replacement stream releases the rejected remux only after opening',
+    (tester) async {
+      final dir = await Directory.systemTemp.createTemp('window-remux-');
+      addTearDown(() => dir.delete(recursive: true));
+      final file = File('${dir.path}/clip.ts');
+      final original = Uint8List.sublistView(
+        await rootBundle.load('assets/segment.ts'),
+      );
+      await file.writeAsBytes(original);
+      final adapter = LocalVideoCompatibility.movie();
+      addTearDown(adapter.dispose);
+      final copy = (await adapter.prepare(file.uri))!;
+      expect(adapter.isRemuxed(copy), isTrue);
+      expect(
+        await adapter.openMovieWindows(
+          file.uri,
+          recovery: MovieRecovery.repackage,
+        ),
+        isNull,
+      );
+      expect(adapter.cached(file.uri), copy);
+      final stream = (await adapter.openMovieWindows(
+        file.uri,
+        recovery: MovieRecovery.software,
+      ))!;
+      expect(await stream.read(0, 8), hasLength(8));
+      expect(adapter.cached(file.uri), isNull);
+      for (var i = 0; i < 30 && File.fromUri(copy).existsSync(); i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(File.fromUri(copy).existsSync(), isFalse);
+      expect(await file.readAsBytes(), orderedEquals(original));
+      stream.close();
+    },
+  );
+
   testWidgets('movie recovery, cancellation and cache ownership', (
     tester,
   ) async {
@@ -126,21 +316,16 @@ void main() {
   );
 
   testWidgets(
-    'native failure, local copy, reuse, eviction and original safety',
+    'native asset failure, local copy, reuse, eviction and original safety',
     (tester) async {
-      final folder = await Directory.systemTemp.createTemp('feed-test-');
-      addTearDown(() => folder.delete(recursive: true));
-      final input = File('${folder.path}/a video.ogv');
-      final bytes = (await rootBundle.load(
-        'assets/legacy.ogv',
-      )).buffer.asUint8List();
-      await input.writeAsBytes(bytes);
+      // A file URI now streams on demand. Bundled assets still exercise
+      // the automatic completed-copy path and its cache handoff.
+      const asset = 'assets/legacy.ogv';
+      final input = FeedVideo.asset('legacy', asset);
+      final bytes = Uint8List.sublistView(await rootBundle.load(asset));
       final compat = LocalVideoCompatibility();
       final p = FeedPlayerController(
-        videos: [
-          FeedVideo(id: 'legacy', uri: input.uri),
-          FeedVideo.asset('normal', 'assets/portrait.mp4'),
-        ],
+        videos: [input, FeedVideo.asset('normal', 'assets/portrait.mp4')],
         compatibility: compat,
         muted: true,
       );
@@ -150,7 +335,8 @@ void main() {
       await moving(tester, p, 0);
       expect(p.value.usedAlternative, isTrue);
       final copy = File.fromUri(compat.cached(input.uri)!);
-      expect(copy.path, isNot(input.path));
+      expect(p.isStreamingMovie, isFalse);
+      expect(copy.uri, isNot(input.uri));
       expect(await copy.length(), greaterThan(0));
       logCase('COPY', describe(p.value));
       p.settle(1);
@@ -168,7 +354,10 @@ void main() {
       p.trimMemory();
       await waitFor(tester, p, (s) => !copy.existsSync());
       expect(compat.peek(input.uri), isNull);
-      expect(await input.readAsBytes(), orderedEquals(bytes));
+      expect(
+        Uint8List.sublistView(await rootBundle.load(asset)),
+        orderedEquals(bytes),
+      );
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
