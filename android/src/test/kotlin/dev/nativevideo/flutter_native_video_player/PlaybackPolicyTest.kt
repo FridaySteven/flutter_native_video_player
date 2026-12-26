@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackPolicyTest {
+    @Test fun progressiveRangesCheckOffsetsAndClipTheTailAtEof() {
+        assertEquals(900000L, RangeDataSource.documentSize("bytes 0-131071/900000", 0, 131071, 131072))
+        assertEquals(900000L, RangeDataSource.documentSize("bytes 899990-899999/900000", 899990, 920000, -1))
+        assertNull(RangeDataSource.documentSize(null, 0, 9, 10))
+        assertNull(RangeDataSource.documentSize("bytes 1-9/30", 0, 9, 10))
+        assertNull(RangeDataSource.documentSize("bytes 0-10/30", 0, 9, 10))
+        assertNull(RangeDataSource.documentSize("bytes 0-9/30", 0, 9, 9))
+        assertNull(RangeDataSource.documentSize("bytes 0-9/*", 0, 9, 10))
+        assertNull(RangeDataSource.documentSize("bytes 0-9/9999999999999999999999", 0, 9, 10))
+    }
+
     @Test fun croppedUhdAvcExcludesAlignedPicturesAndHighFrameRates() {
         for (fps in listOf(-1f, 24f, 29.97f, 30f)) {
             assertTrue(PlaybackPolicy.croppedUhdAvc("video/avc", 3840, 1714, fps))

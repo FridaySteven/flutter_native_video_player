@@ -8,6 +8,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.StreamKey
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
@@ -149,11 +150,16 @@ internal class FeedSources(
         .setConnectTimeoutMs(6500).setReadTimeoutMs(8000)
     private val direct = DefaultMediaSourceFactory(DefaultDataSource.Factory(app, http), FeedExtractors())
     private val movies = DefaultMediaSourceFactory(androidx.media3.datasource.DataSource.Factory { MovieDataSource(channel) })
-    private val cached by lazy {
-        val cache = FeedDisk.get(app) ?: return@lazy direct
+    private val rangedHttp = DataSource.Factory { RangeDataSource(http.createDataSource()) }
+    private val ranged by lazy { DefaultMediaSourceFactory(rangedHttp, FeedExtractors()) }
+    private val cached by lazy { withCache(http, direct) }
+    private val cachedRanges by lazy { withCache(rangedHttp, ranged) }
+
+    private fun withCache(upstream: DataSource.Factory, fallback: DefaultMediaSourceFactory): DefaultMediaSourceFactory {
+        val cache = FeedDisk.get(app) ?: return fallback
         val factory = CacheDataSource.Factory().setCache(cache)
-            .setUpstreamDataSourceFactory(http).setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-        DefaultMediaSourceFactory(DefaultDataSource.Factory(app, factory), FeedExtractors())
+            .setUpstreamDataSourceFactory(upstream).setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        return DefaultMediaSourceFactory(DefaultDataSource.Factory(app, factory), FeedExtractors())
     }
     private val keys = mutableMapOf<MediaItem, Int>()
     private var key = 0
@@ -220,14 +226,20 @@ internal class FeedSources(
                 listOf("mp4", "mov", "m4v", "webm", "mkv", "3gp")
         val rank = ++key
         keys[item] = rank
-        manager.add((if (useCache) cached else direct).createMediaSource(item), rank)
+        val source = when {
+            item.localConfiguration?.tag == true -> if (useCache) cachedRanges else ranged
+            useCache -> cached
+            else -> direct
+        }
+        manager.add(source.createMediaSource(item), rank)
     }
 
     fun source(item: MediaItem, fresh: Boolean = false): MediaSource {
         if (item.localConfiguration?.uri?.scheme == "feedmovie") return movies.createMediaSource(item)
-        if (fresh) return direct.createMediaSource(item)
+        val fallback = if (item.localConfiguration?.tag == true) ranged else direct
+        if (fresh) return fallback.createMediaSource(item)
         add(item)
-        return manager.getMediaSource(item) ?: direct.createMediaSource(item)
+        return manager.getMediaSource(item) ?: fallback.createMediaSource(item)
     }
 
     fun update(active: MediaItem, nearby: List<MediaItem>, allow: Boolean) {

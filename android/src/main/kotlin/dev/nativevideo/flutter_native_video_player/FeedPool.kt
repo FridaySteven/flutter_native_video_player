@@ -162,7 +162,9 @@ internal class FeedPool(
             val path = requireNotNull(original.path).removePrefix("/")
             Uri.Builder().scheme("asset").path("/" + assets.getAssetFilePathByName(path)).build()
         } else original
-        return MediaItem.Builder().setMediaId(map["id"] as String).setUri(uri).build()
+        return MediaItem.Builder().setMediaId(map["id"] as String).setUri(uri).apply {
+            if (map["range"] == true && uri.scheme in listOf("http", "https")) setTag(true)
+        }.build()
     }
 
     private fun window(args: Map<*, *>, playing: MediaItem): List<MediaItem> {

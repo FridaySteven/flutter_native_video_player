@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:feed_video_compat/feed_video_compat.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_native_video_player/flutter_native_video_player.dart';
@@ -122,6 +123,37 @@ class MediaOrigin {
 
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
+
+  testWidgets('range-enabled feeds keep native AVC playback and seeking', (
+    tester,
+  ) async {
+    final origin = MediaOrigin();
+    await origin.open();
+    addTearDown(() => origin.server.close(force: true));
+    final adapter = LocalVideoCompatibility(rangeOrigins: {origin.base});
+    final player = FeedPlayerController(
+      videos: [origin.clip('portrait.mp4')],
+      compatibility: adapter,
+      loop: false,
+    )..setVolume(.001);
+    addTearDown(player.dispose);
+    await tester.pumpWidget(surface(player));
+    player.select(0);
+    await moving(tester, player, 0);
+    player.seekTo(const Duration(milliseconds: 2100));
+    await waitFor(
+      tester,
+      player,
+      (s) => s.hasFrame && s.position.inMilliseconds >= 2200,
+    );
+    await waitFor(tester, player, (s) => s.phase == FeedPhase.ended);
+    expect(player.value.attempts, 1);
+    expect(player.value.usedAlternative, isFalse);
+    expect(adapter.networkBytes, 0);
+    expect(adapter.softwareWindows, 0);
+    logCase('RANGE_NATIVE', describe(player.value));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('DASH and an HLS alternative share the same fragmented MP4', (
     tester,
