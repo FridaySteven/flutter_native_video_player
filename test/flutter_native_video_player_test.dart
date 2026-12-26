@@ -1190,6 +1190,130 @@ void main() {
     expect(() => p.select(12), throwsRangeError);
   });
 
+  testWidgets(
+    'explicit scroll hold keeps both pictures until the final selection',
+    (tester) async {
+      final videos = clips(4);
+      final p = FeedPlayerController(
+        videos: videos.take(3).toList(),
+        resumeOnReturn: true,
+      );
+      addTearDown(p.dispose);
+      p.select(1);
+      final first = token;
+      await send({
+        'kind': 'state',
+        'phase': 'playing',
+        'texture': 7,
+        'width': 360,
+        'height': 640,
+        'frames': 6,
+        'position': 1250,
+        'players': 2,
+        'prepared': 'id-2',
+        'preview': {'texture': 8, 'width': 640, 'height': 360},
+      });
+      p.holdForScroll();
+      p.holdForScroll();
+      p.replaceVideos(videos.skip(1).toList());
+      await tester.pump(const Duration(seconds: 2));
+      expect(events.map((e) => e.method), ['activate', 'hold']);
+      expect(p.playWhenReady, isFalse);
+      expect(p.surface.value, isNull);
+      expect(p.outgoing.value?.textureId, 7);
+      expect(p.preview.value?.textureId, 8);
+      await frame(revision: first, texture: 91);
+      expect(p.surface.value, isNull);
+      p.settle(1);
+      expect(activations, hasLength(2));
+      expect(activations.last.arguments['item']['id'], 'id-2');
+      expect(activations.last.arguments['play'], isTrue);
+      expect(p.preview.value?.textureId, 8);
+      await frame(texture: 8);
+      p.holdForScroll();
+      p.settle(0);
+      expect(activations.last.arguments['position'], 1250);
+      expect(activations.last.arguments['resumeToken'], first);
+      p.stop();
+    },
+  );
+
+  testWidgets(
+    'rolling the window preserves a promoted picture and swipe direction',
+    (tester) async {
+      final videos = clips(4);
+      final p = make(videos: videos.take(2).toList())..select(0);
+      await send({
+        'kind': 'state',
+        'phase': 'playing',
+        'texture': 7,
+        'width': 360,
+        'height': 640,
+        'prepared': 'id-1',
+        'preview': {'texture': 8, 'width': 640, 'height': 360},
+      });
+      p.holdForScroll();
+      p.select(1);
+      p.replaceVideos(videos.take(3).toList());
+      expect(p.value.phase, FeedPhase.preparing);
+      expect(p.preview.value?.textureId, 8);
+      await frame(texture: 8);
+      p.holdForScroll();
+      p.replaceVideos(videos.skip(1).toList());
+      p.select(1);
+      expect(activations, hasLength(3));
+      expect(activations.last.arguments['favorNext'], isTrue);
+      expect(activations.last.arguments['neighbors'].first['id'], 'id-3');
+      p.stop();
+    },
+  );
+
+  testWidgets('held pictures never follow an ID to a replacement source', (
+    tester,
+  ) async {
+    final p = make(videos: clips(2))..select(0);
+    await send({
+      'kind': 'state',
+      'phase': 'playing',
+      'texture': 7,
+      'width': 360,
+      'height': 640,
+      'prepared': 'id-1',
+      'preview': {'texture': 8, 'width': 640, 'height': 360},
+    });
+    p.holdForScroll();
+    p.replaceVideos([clips().first, FeedVideo.asset('id-1', 'new.mp4')]);
+    expect(p.preview.value, isNull);
+    expect(p.outgoing.value?.id, 'id-0');
+    p.replaceVideos([FeedVideo.asset('id-0', 'changed.mp4')]);
+    expect(p.outgoing.value, isNull);
+    expect(activations, hasLength(1));
+    p.select(0, autoplay: false);
+    p.settle(0);
+    expect(activations.last.arguments['item']['uri'], 'asset:/changed.mp4');
+    expect(activations.last.arguments['play'], isFalse);
+    p.stop();
+  });
+
+  testWidgets('a hold cancels pending playback recovery and releases on hide', (
+    tester,
+  ) async {
+    final p = make()..select(0);
+    await failWith('network');
+    p.holdForScroll();
+    await tester.pump(const Duration(seconds: 1));
+    expect(activations, hasLength(1));
+    p.didChangeAppLifecycleState(AppLifecycleState.paused);
+    p.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump(const Duration(seconds: 1));
+    expect(activations, hasLength(1));
+    expect(p.playWhenReady, isFalse);
+    expect(p.preview.value, isNull);
+    p.settle(1);
+    expect(activations.last.arguments['item']['id'], 'id-1');
+    p.stop();
+  });
+
   testWidgets('1,000 intermediate targets use one hold and no new decoders', (
     tester,
   ) async {

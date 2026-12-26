@@ -239,7 +239,11 @@ final class FeedPool: NSObject {
         case "window":
             if let clip = slot.source?.clip {
                 neighbors = parseNeighbors(args, current: clip)
-                if standby?.source?.clip != neighbors.first { discardStandby() }
+                // A forward URL can arrive just after the last picture was
+                // parked. Keep it for reversal until tryWarm recycles the slot.
+                if let standby, standby.source.map({ neighbors.contains($0.clip) }) != true {
+                    discardStandby()
+                }
                 warmTried = false
                 updateAssets(clip)
             }

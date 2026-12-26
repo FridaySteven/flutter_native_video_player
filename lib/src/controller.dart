@@ -272,18 +272,45 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       ? copy
       : null;
 
-  /// Update a paginated feed without interrupting an unchanged active clip.
+  /// Replaces the feed while retaining the active entry by ID.
+  ///
+  /// Removing the ID stops playback. Changing its primary or fallback URI,
+  /// or removing the selected rendition URI, normally reopens the entry.
+  /// During [holdForScroll] these changes stop playback until a new selection.
+  /// Reordering alone updates [FeedPlayback.index] without restarting playback.
   void replaceVideos(List<FeedVideo> videos) {
     _checkAlive();
     final old = _index < 0 ? null : _video;
+    final previous = _videos;
     _videos = _validate(videos);
-    _outgoing.value = null;
-    _preview.value = null;
+    // A rolling window can drop its far edge during a drag or while the
+    // standby is being promoted. Never transfer a picture to a new URI.
+    for (final slot in [_outgoing, _preview]) {
+      final id = slot.value?.id;
+      if (id == null) continue;
+      final source = previous.where((v) => v.id == id).firstOrNull;
+      final promoting = value.phase == FeedPhase.preparing && value.id == id;
+      if ((!_held && !promoting) ||
+          source == null ||
+          !_videos.any(
+            (v) =>
+                v.id == id &&
+                v.uri == source.uri &&
+                v.alternative == source.alternative,
+          )) {
+        slot.value = null;
+      }
+    }
     if (old == null) return;
     final index = _videos.indexWhere((item) => item.id == old.id);
     if (index < 0) {
       stop();
       return;
+    }
+    // The held index is still the origin of the swipe. Keep consecutive
+    // forward commits recognizable when the host removes the oldest page.
+    if (_waitingForSelection && _committedIndex == _index) {
+      _committedIndex = index;
     }
     _index = index;
     if (!_owns) return;
@@ -295,6 +322,10 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     if (old.uri != _video.uri ||
         old.alternative != _video.alternative ||
         (_rendition != null && !_video.qualities.containsValue(_rendition))) {
+      if (_waitingForSelection) {
+        stop();
+        return;
+      }
       if (old.uri != _video.uri) _initialPositionMs = null;
       _start();
     } else {
@@ -307,9 +338,60 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     }
   }
 
-  /// Call from onPageChanged with scrolling=true during a drag or fling.
-  /// Commit the final index with scrolling=false at ScrollEndNotification.
-  /// Intermediates are coalesced and the last request always wins.
+  void _rememberPosition() {
+    if (!resumeOnReturn || _index < 0 || _held) return;
+    final key = (_video.id, _video.uri);
+    _positions.remove(key);
+    if (_resumeMs > 0 && value.phase != FeedPhase.ended) {
+      // A still-parked slot has a more recent picture than the sampled
+      // position. An unconfirmed seek must always use its requested time.
+      _positions[key] = (
+        ms: _resumeMs,
+        token: _ready && _pendingSeek == null && !value.isReversing
+            ? _generation
+            : null,
+      );
+      if (_positions.length > 32) _positions.remove(_positions.keys.first);
+    }
+  }
+
+  void _hold() {
+    if (_held) return;
+    if (_preview.value == null) {
+      _preview.show(_surface.value, _surface.crop);
+    } else {
+      _outgoing.show(_surface.value, _surface.crop);
+    }
+    _send('hold');
+    _invalidate();
+    _held = true;
+  }
+
+  bool get _waitingForSelection => _held && _settle == null;
+
+  /// Silences the current clip and holds its pictures until a new selection.
+  ///
+  /// Use this when the destination index or URL is unknown. No timer opens
+  /// a crossed page. Call [select] on settlement, including after a reversal,
+  /// or [stop] on cancellation. Background release ends the hold.
+  void holdForScroll() {
+    _checkAlive();
+    if (!_owns || _inactive || _waitingForSelection) return;
+    _rememberPosition();
+    _wantsPlay = false;
+    _settle?.cancel();
+    _settle = null;
+    _hold();
+    _publish(
+      FeedPlayback(index: _index, id: _video.id, phase: FeedPhase.selecting),
+    );
+  }
+
+  /// Selects the video at [index] with the requested [autoplay] intent.
+  ///
+  /// Set [scrolling] to `true` during a drag or fling and call [settle] at
+  /// [ScrollEndNotification] to commit the final index immediately. Without
+  /// a settle notification the latest pending selection starts after 80 ms.
   ///
   /// [initialPosition] opens a new selection at a saved offset in the same
   /// native request, overriding [resumeOnReturn]. Use [seekTo] to reposition
@@ -336,23 +418,9 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       _owner = this;
       _channel.setMethodCallHandler(_receive);
     }
-    if (_index >= 0 && !_held && !same && resumeOnReturn) {
-      final key = (_video.id, _video.uri);
-      _positions.remove(key);
-      if (_resumeMs > 0 && value.phase != FeedPhase.ended) {
-        // A still-parked slot has a more recent picture than the sampled
-        // position. An unconfirmed seek must always use its requested time.
-        _positions[key] = (
-          ms: _resumeMs,
-          token: _ready && _pendingSeek == null && !value.isReversing
-              ? _generation
-              : null,
-        );
-        if (_positions.length > 32) _positions.remove(_positions.keys.first);
-      }
-    }
+    if (!same) _rememberPosition();
     if (index != _index && _index >= 0) _direction = index > _index ? 1 : -1;
-    final rapid = !same && _now - _lastChange < 70;
+    final rapid = !same && !_waitingForSelection && _now - _lastChange < 70;
     // A second call for the same held page may just be the pager settling.
     // A different page must never inherit that page's requested offset.
     if (!same || initialPosition != null) {
@@ -370,16 +438,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     _settle?.cancel();
     final warm = value.preparedId == _video.id;
     if (!_inactive && (scrolling || (rapid && !warm))) {
-      if (!_held) {
-        if (_preview.value == null) {
-          _preview.show(_surface.value, _surface.crop);
-        } else {
-          _outgoing.show(_surface.value, _surface.crop);
-        }
-        _send('hold');
-        _invalidate();
-      }
-      _held = true;
+      _hold();
       _publish(
         FeedPlayback(index: index, id: _video.id, phase: FeedPhase.selecting),
       );
@@ -389,7 +448,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     _start();
   }
 
-  /// Explicitly commit a snap immediately, even after a very fast fling.
+  /// Commits the page at [index] immediately, including after a fast fling.
   void settle(int index) {
     _checkAlive();
     RangeError.checkValidIndex(index, _videos);
@@ -1706,6 +1765,11 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     _background = hidden;
     if (!_owns || value.phase == FeedPhase.failed) return;
     if (hidden) {
+      if (_waitingForSelection) {
+        // The host has not committed a page to restore on foregrounding.
+        stop();
+        return;
+      }
       if (_preparation.value != null || isStreamingMovie) {
         _triedAudio = _triedVideoWindows = false;
       }

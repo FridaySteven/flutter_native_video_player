@@ -143,8 +143,13 @@ void main() {
         (s) => s.preparedId == 'clip-1' && s.position.inMilliseconds >= 600,
       );
       final before = p.value;
+      p.holdForScroll();
       p.settle(1);
       await waitFor(t, p, (s) => s.hasFrame && s.preparedId == 'clip-0');
+      // A host may finish resolving the next source after promotion. This
+      // must not evict the reverse picture while it is still in the window.
+      p.replaceVideos(demoVideos(3));
+      p.holdForScroll();
       p.settle(0);
       await waitFor(t, p, (s) => s.hasFrame && s.index == 0);
       final reused = p.value;
@@ -153,6 +158,7 @@ void main() {
       expect(reused.position, greaterThanOrEqualTo(before.position));
       expect(reused.playerCount, 2);
       expect(reused.attempts, 1);
+      p.replaceVideos(demoVideos(2));
 
       // Drop the parked slot. Its replacement has the right ID, but the
       // opening picture at zero cannot satisfy the saved position.

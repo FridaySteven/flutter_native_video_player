@@ -282,6 +282,17 @@ internal class FeedPool(
 
     fun control(method: String, args: Map<*, *>) {
         if (closed || (method != "trim" && token != (args["token"] as Number).toLong())) return
+        // Resolving another neighbour must not force a queued decoder open
+        // before the rapid-switch guard expires. Keep only the latest window.
+        if (method == "window") {
+            pending?.let { queued ->
+                pending = buildMap<Any?, Any?> {
+                    putAll(queued)
+                    put("neighbors", args["neighbors"])
+                }
+                return
+            }
+        }
         // A new gesture cancels the queued start. A transport command must
         // instead operate on the new clip, even before its opening deadline.
         takePending()?.let {
@@ -306,7 +317,9 @@ internal class FeedPool(
             }
             "window" -> {
                 neighbors = window(args, slot.item)
-                if (standby?.item != neighbors.firstOrNull()) discardStandby()
+                // An appended forward source can outrank the parked reverse
+                // picture. Let tryWarm recycle that slot after its grace period.
+                standby?.let { if (it.item !in neighbors) discardStandby() }
                 warmTried = false
                 sources.update(slot.item, neighbors, preloading)
             }
