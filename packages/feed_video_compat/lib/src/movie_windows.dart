@@ -6,7 +6,10 @@ extension _SoftwareWindows on LocalVideoCompatibility {
     MovieRecovery recovery,
   ) async {
     final audio = recovery == MovieRecovery.audio;
-    if ((!audio && !allowSoftwareVideo) || _closed || !_localFile(source)) {
+    final remote = !audio && MovieRanges.allowed(source, _rangeOrigins);
+    if ((!audio && !allowSoftwareVideo) ||
+        _closed ||
+        (!remote && !_localFile(source))) {
       return null;
     }
     cancel();
@@ -18,6 +21,11 @@ extension _SoftwareWindows on LocalVideoCompatibility {
       if (job.cancelled || _closed || !audio && !allowSoftwareVideo) {
         stream?.close();
         return null;
+      }
+      // A range source has no completed-file fallback to report the limit.
+      final limit = job.limit;
+      if (remote && stream == null && limit != null) {
+        throw FeedPreparationException(limit);
       }
       if (stream != null) {
         final copy = _files[source];
@@ -49,23 +57,39 @@ extension _SoftwareWindows on LocalVideoCompatibility {
   ) async {
     final timer = Timer(const Duration(seconds: 12), job.cancel);
     Directory? folder;
+    MovieRanges? ranges;
     var ready = false;
     try {
-      final file = File.fromUri(source);
-      final stat = await file.stat();
-      if (stat.type != FileSystemEntityType.file ||
-          stat.size <= 0 ||
-          stat.size > maxInputBytes ||
+      final file = _localFile(source) ? File.fromUri(source) : null;
+      final stat = await file?.stat();
+      final overhead = file == null ? MovieRanges.memory : 0;
+      if ((stat != null &&
+              (stat.type != FileSystemEntityType.file ||
+                  stat.size <= 0 ||
+                  stat.size > _windowBytes)) ||
           job.cancelled ||
-          !await job.hasRoom(0)) {
+          !await job.hasRoom(0, memory: overhead)) {
         return null;
       }
-      final metadata = await job.probe(_inputArgs(file));
+      if (file == null) {
+        ranges = await MovieRanges.open(
+          source,
+          _rangeOrigins,
+          _windowBytes,
+          job.signal.future,
+        );
+      }
+      final metadata = await job.probe(
+        ranges?.arguments(probe: true) ?? _inputArgs(file!),
+      );
+      if (ranges?.failure case final failure?) {
+        throw FeedPreparationException(failure);
+      }
       if (job.cancelled || metadata == null) return null;
       final plan = MoviePlan.inspect(
         metadata,
-        inputBytes: stat.size,
-        maxSeconds: maxSeconds,
+        inputBytes: ranges?.length ?? stat!.size,
+        maxSeconds: _windowSeconds,
         maxPixels: maxInputPixels,
         apple: Platform.isIOS,
         audioOnly: recovery == MovieRecovery.audio,
@@ -78,13 +102,17 @@ extension _SoftwareWindows on LocalVideoCompatibility {
               plan.seconds < 1.5)) {
         return null;
       }
-      if (!await job.hasRoom(MovieLayout.limit, memory: plan.windowMemory)) {
+      if (!await job.hasRoom(
+        MovieLayout.limit,
+        memory: plan.windowMemory + overhead,
+      )) {
         return null;
       }
       folder = await MovieFiles.shared.create();
       final movie = _WindowedMovie(
         file,
-        _signature(stat),
+        stat == null ? null : _signature(stat),
+        ranges,
         maxInputPixels,
         plan,
         job,
@@ -94,11 +122,17 @@ extension _SoftwareWindows on LocalVideoCompatibility {
       if (job.cancelled || _closed) return null;
       ready = true;
       return movie;
+    } on FeedPreparationException {
+      if (job.cancelled || _closed) return null;
+      rethrow;
     } on Exception {
       return null;
     } finally {
       timer.cancel();
-      if (folder != null && !ready) await MovieFiles.shared.release(folder);
+      if (!ready) {
+        ranges?.close();
+        if (folder != null) await MovieFiles.shared.release(folder);
+      }
     }
   }
 }
@@ -110,6 +144,7 @@ class _WindowedMovie implements FeedMovieStream {
   _WindowedMovie(
     this.file,
     this.signature,
+    this.ranges,
     this.maxPixels,
     this.plan,
     this.job,
@@ -122,8 +157,9 @@ class _WindowedMovie implements FeedMovieStream {
               audio: plan.audio.isNotEmpty,
             );
 
-  final File file;
-  final (int, DateTime) signature;
+  final File? file;
+  final (int, DateTime)? signature;
+  final MovieRanges? ranges;
   final int maxPixels;
   final MoviePlan plan;
   final _Job job;
@@ -133,13 +169,25 @@ class _WindowedMovie implements FeedMovieStream {
   Future<void> _tail = Future.value();
   void Function(Future<void>)? onClose;
   int _pending = 0;
+  int? _requested;
   bool _closed = false;
   int windows = 0;
 
   @override
   int get length => layout.length;
 
+  Future<bool> _valid() async {
+    if (ranges?.failure case final failure?) {
+      throw FeedPreparationException(failure);
+    }
+    return ranges != null
+        ? !ranges!.closed
+        : _signature(await file!.stat()) == signature;
+  }
+
   void trim() {
+    _requested = null;
+    ranges?.trim();
     while (_cache.length > 1) {
       _cache.remove(_cache.keys.first);
     }
@@ -156,17 +204,46 @@ class _WindowedMovie implements FeedMovieStream {
     return work;
   }
 
+  // Media3 can resume filling its buffer with less than one conversion's
+  // worth of playback left. After consecutive reads, keep one more section
+  // ready on the same serial worker. A seek alone never starts a chain.
+  Future<MovieWindow> _readWindow(int index) async {
+    final previous = _requested;
+    _requested = index;
+    final data = await _fetch(index);
+    final video = layout;
+    if (ranges != null &&
+        video is MovieFragments &&
+        previous != null &&
+        previous + 1 == index &&
+        _requested == index &&
+        index + 1 < video.count &&
+        !_closed) {
+      _fetch(index + 1).ignore();
+    }
+    return data;
+  }
+
   Future<MovieWindow> _window(int index) async {
     if (_closed || job.cancelled) throw const FormatException();
     final cached = _cache.remove(index);
     if (cached != null) return _cache[index] = cached;
-    if (!await job.hasRoom(MovieLayout.limit, memory: plan.windowMemory)) {
+    if (!await job.hasRoom(
+      MovieLayout.limit,
+      memory: plan.windowMemory + (ranges == null ? 0 : MovieRanges.memory),
+    )) {
+      final limit = job.limit;
+      if (ranges != null && limit != null) {
+        throw FeedPreparationException(limit);
+      }
       throw const FormatException();
     }
     final scratch = File('${folder.path}/playable.mp4');
     final timeout = Timer(const Duration(seconds: 4), job.cancel);
     try {
-      final input = _inputArgs(file, threads: plan.windowThreads);
+      final input =
+          ranges?.arguments(threads: plan.windowThreads) ??
+          _inputArgs(file!, threads: plan.windowThreads);
       final ok = await job.encode(
         plan.windowArguments(
           input,
@@ -180,10 +257,13 @@ class _WindowedMovie implements FeedMovieStream {
               index == (layout as MovieFragments).count - 1,
         ),
       );
+      if (ranges?.failure case final failure?) {
+        throw FeedPreparationException(failure);
+      }
       if (!ok ||
           job.cancelled ||
           await scratch.length() >= MovieLayout.limit ||
-          _signature(await file.stat()) != signature) {
+          !await _valid()) {
         throw const FormatException();
       }
       final bytes = layout.fragment(index, await scratch.readAsBytes());
@@ -211,9 +291,12 @@ class _WindowedMovie implements FeedMovieStream {
     }
     _pending++;
     try {
-      if (_signature(await file.stat()) != signature || _closed) return null;
-      final result = await layout.read(offset, count, _fetch);
+      if (!await _valid() || _closed) return null;
+      final result = await layout.read(offset, count, _readWindow);
       return _closed ? null : result;
+    } on FeedPreparationException {
+      close();
+      rethrow;
     } on Exception {
       close();
       return null;
@@ -226,6 +309,7 @@ class _WindowedMovie implements FeedMovieStream {
   void close() {
     if (_closed) return;
     _closed = true;
+    ranges?.close();
     job.cancel();
     _cache.clear();
     final cleanup = _tail.then((_) => MovieFiles.shared.release(folder));

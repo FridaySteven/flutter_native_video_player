@@ -161,6 +161,8 @@ void main() {
         expect(movie.canEncode, isFalse);
         expect(movie.toneMap, isTrue);
         expect(movie.windowFps, 30);
+        expect(movie.windowThreads, 3);
+        expect(plan(source, audioOnly: true)!.windowThreads, 1);
         expect(movie.preferRemux, isFalse);
         final command = movie.windowArguments(
           ['-i', '/film'],
@@ -181,10 +183,13 @@ void main() {
   );
 
   test(
-    'movie preparation reports the resource that stopped work before probe',
+    'local and range preparation report resource limits before probing',
     () async {
       final adapter = LocalVideoCompatibility.movie();
       addTearDown(adapter.dispose);
+      final origin = Uri.parse('https://video.test');
+      final ranges = LocalVideoCompatibility(rangeOrigins: {origin});
+      addTearDown(ranges.dispose);
       const channel = MethodChannel('flutter_native_video_player');
       final messenger =
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -204,20 +209,30 @@ void main() {
                 : 1024 * 1024 * 1024,
           };
         });
+        final rejected = throwsA(
+          isA<FeedPreparationException>().having(
+            (e) => e.reason,
+            'reason',
+            reason,
+          ),
+        );
         await expectLater(
           adapter.prepareMovie(
             File('pubspec.yaml').absolute.uri,
             recovery: MovieRecovery.repackage,
             onProgress: (_) => fail('No encoding without resources'),
           ),
-          throwsA(
-            isA<FeedPreparationException>().having(
-              (e) => e.reason,
-              'reason',
-              reason,
-            ),
-          ),
+          rejected,
         );
+        await expectLater(
+          ranges.openMovieWindows(
+            origin.resolve('/video.mp4'),
+            recovery: MovieRecovery.software,
+          ),
+          rejected,
+        );
+        expect(ranges.networkBytes, 0);
+        expect(ranges.softwareWindows, 0);
       }
     },
   );

@@ -1,5 +1,7 @@
-/// Optional, bounded software preparation. Playback always returns to the
-/// native feed pool. This package is not a dependency of the core plugin.
+/// Optional recovery for local files, Flutter assets and progressive video URLs.
+///
+/// Give each [FeedPlayerController] its own [LocalVideoCompatibility] adapter.
+/// Media3 and AVPlayer play the resulting virtual stream or temporary file.
 library;
 
 import 'dart:async';
@@ -22,15 +24,17 @@ import 'src/matroska.dart';
 import 'src/movie_files.dart';
 import 'src/movie_fragments.dart';
 import 'src/movie_plan.dart';
+import 'src/movie_ranges.dart';
 
 part 'src/movie_job.dart';
 part 'src/movie_stream.dart';
 part 'src/movie_replay_cache.dart';
 part 'src/movie_windows.dart';
 
-/// Converts eligible finite short files into a temporary MP4, off the UI
-/// thread. Network fetches are disabled unless the host provides [download].
-/// A downloader writes only to the given file and should abort when cancelled.
+/// A callback that downloads a complete short clip for local preparation.
+///
+/// Write [source] only to [destination], enforce [byteLimit] during transfer
+/// and abort when [cancelled] completes. The adapter handles conversion.
 typedef DownloadClip =
     Future<void> Function(
       Uri source,
@@ -39,9 +43,11 @@ typedef DownloadClip =
       int byteLimit,
     );
 
-/// An opt-in downloader for public progressive videos at approved HTTPS origins.
-/// It never follows redirects or passes a remote URL to the codec library.
-/// For private media provide a [DownloadClip] with the host app's transport.
+/// Creates a complete-file downloader for public videos at [allowedOrigins].
+///
+/// Supply HTTPS origins without credentials, paths, queries or fragments.
+/// The downloader rejects redirects and requires a `200` response. For
+/// private media, provide a [DownloadClip] with the host app's transport.
 DownloadClip httpsClipDownloader({required Set<Uri> allowedOrigins}) {
   if (allowedOrigins.isEmpty ||
       allowedOrigins.any(
@@ -121,27 +127,49 @@ DownloadClip httpsClipDownloader({required Set<Uri> allowedOrigins}) {
   };
 }
 
+/// Recovers rejected video through virtual streams or temporary copies.
+///
+/// Use [LocalVideoCompatibility.new] for feeds or [LocalVideoCompatibility.movie]
+/// for local movie libraries. Each adapter belongs to one controller.
 class LocalVideoCompatibility
-    implements FeedWindowedCompatibility, FeedPreloadCompatibility {
+    implements FeedRangeCompatibility, FeedPreloadCompatibility {
+  /// Creates a feed adapter with optional network recovery.
+  ///
+  /// Supply trusted HTTPS origins in [rangeOrigins] for on-demand recovery
+  /// of progressive MP4 or MOV clips. A nonempty set disables [download] for
+  /// every origin. Failed range requests never trigger a complete download.
+  ///
+  /// Completed copies, label repairs and Matroska indexing default to 64 MiB
+  /// and 45 seconds. On-demand conversion defaults to 512 MiB and 600 seconds.
+  /// Explicit [maxInputBytes] and [maxSeconds] apply to both budgets. An
+  /// explicit [maxSeconds] must be between 1 and 120.
   LocalVideoCompatibility({
     this.download,
+    Set<Uri> rangeOrigins = const {},
     this.maxInputPixels = 4096 * 2304,
-    this.maxInputBytes = MoviePlan.shortClipBytes,
-    this.maxSeconds = MoviePlan.shortClipSeconds,
+    int? maxInputBytes,
+    int? maxSeconds,
   }) : _movie = false,
+       _rangeOrigins = MovieRanges.origins(rangeOrigins),
+       maxInputBytes = maxInputBytes ?? MoviePlan.shortClipBytes,
+       maxSeconds = maxSeconds ?? MoviePlan.shortClipSeconds,
+       _windowBytes = maxInputBytes ?? 512 * 1024 * 1024,
+       _windowSeconds = maxSeconds ?? 600,
        replayCache = null,
        allowSoftwareVideo = true {
     if (maxInputPixels <= 0 ||
         maxInputPixels > 8192 * 4320 ||
-        maxInputBytes <= 0 ||
-        maxSeconds <= 0 ||
-        maxSeconds > 120) {
+        this.maxInputBytes <= 0 ||
+        this.maxSeconds <= 0 ||
+        this.maxSeconds > 120) {
       throw ArgumentError('Invalid video preparation budget');
     }
   }
 
-  /// For explicit local movie playback. No remote download and no preloading
-  /// conversions. At most one movie copy is retained by this controller.
+  /// Creates an adapter for local files in [FeedPlaybackMode.movie].
+  ///
+  /// Preparation defaults to 16 GiB and six hours. At most one completed copy
+  /// is retained. Supply [replayCache] to hand a played copy to another route.
   LocalVideoCompatibility.movie({
     this.maxInputPixels = 4096 * 2304,
     this.maxInputBytes = 16 * 1024 * 1024 * 1024,
@@ -149,6 +177,9 @@ class LocalVideoCompatibility
     this.allowSoftwareVideo = true,
     this.replayCache,
   }) : _movie = true,
+       _rangeOrigins = const {},
+       _windowBytes = maxInputBytes,
+       _windowSeconds = maxSeconds,
        download = null {
     if (maxInputPixels <= 0 ||
         maxInputPixels > 8192 * 4320 ||
@@ -170,14 +201,36 @@ class LocalVideoCompatibility
     if (!_closed && replayCache != null) _played = _files[source];
   }
 
-  /// Applies to subsequent recovery attempts. Remux and audio repair remain
-  /// available when disabled. A successful native play never invokes FFmpeg.
+  /// Whether subsequent recovery attempts can re-encode the video.
+  ///
+  /// Container changes and audio repair remain available when disabled.
   @override
   bool allowSoftwareVideo;
+
+  /// The complete-file downloader used only when no range origins are set.
   final DownloadClip? download;
+
+  /// The input picture area limit in pixels before scaling.
   final int maxInputPixels;
+
+  /// The input size limit for completed copies, label repair and indexing.
   final int maxInputBytes;
+
+  /// The duration limit for completed copies, label repair and indexing.
   final int maxSeconds;
+  final int _windowBytes;
+  final int _windowSeconds;
+  final Set<String> _rangeOrigins;
+
+  @override
+  bool usesNetworkWindows(Uri source) =>
+      _rangeOrigins.isNotEmpty && MovieRanges.allowed(source, _rangeOrigins);
+
+  /// Original compressed bytes fetched by the current compatibility stream.
+  ///
+  /// Excludes native playback requests and in-memory cache hits. Returns
+  /// zero when no network compatibility stream is active.
+  int get networkBytes => _software?.ranges?.received ?? 0;
   final _files = <Uri, File>{};
   final _sources = <Uri, (int, DateTime)>{};
   Future<void> _tail = Future.value();
@@ -189,13 +242,19 @@ class LocalVideoCompatibility
   _WindowedMovie? _software;
   int _revision = 0;
 
-  /// Includes windows generated again after a distant seek.
+  /// The number of generated sections, including those regenerated after seeks.
   int get softwareWindows => _software?.windows ?? 0;
   @override
   bool get hasWindowedAudio => _software?.plan.audioOnly == true;
+
+  /// The output frame rate of the active software video stream, if any.
   int? get softwareFps =>
       _software?.plan.audioOnly == false ? _software?.plan.windowFps : null;
+
+  /// Whether the active software stream converts identified PQ or HLG to SDR.
   bool get toneMapped => _software?.plan.toneMap ?? false;
+
+  /// The active indexed Matroska stream, if any.
   LocalMovieStream? get activeMovie =>
       _active?.closed == false ? _active : null;
 
@@ -439,7 +498,9 @@ class LocalVideoCompatibility
         file = await input.writeAsBytes(
           bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes),
         );
-      } else if (download != null && source.scheme == 'https') {
+      } else if (_rangeOrigins.isEmpty &&
+          download != null &&
+          source.scheme == 'https') {
         await download!(source, input, job.signal.future, maxInputBytes);
         file = input;
       } else {

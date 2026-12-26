@@ -12,8 +12,9 @@ List<String> hevcRepair(Map video) {
 
 typedef StreamInfo = Map<String, dynamic>;
 
-/// Plans only a local, finite input that was probed with a demuxer allowlist.
-/// Limit simultaneous audio encoders and subtitle queues independently of size.
+/// A conversion plan for a finite local file or progressive range source.
+///
+/// Audio encoder and subtitle queue counts are bounded independently of size.
 class MoviePlan {
   static const shortClipBytes = 64 * 1024 * 1024;
   static const shortClipSeconds = 45;
@@ -123,8 +124,8 @@ class MoviePlan {
       !audioOnly &&
       !const {'smpte2084', 'arib-std-b67'}.contains(video['color_transfer']);
 
-  // A regular encode cannot preserve HDR. Only the windowed path has a
-  // colour-managed SDR fallback, and only for a fully identified signal.
+  // Windowed video and completed feed clips can convert a fully identified
+  // HDR signal to SDR. Completed movie encodes still exclude PQ and HLG.
   bool get toneMap =>
       !audioOnly &&
       const {'smpte2084', 'arib-std-b67'}.contains(video['color_transfer']) &&
@@ -155,13 +156,13 @@ class MoviePlan {
     return (n / d).round().clamp(1, 30);
   }
 
-  // Give UHD decoding more parallelism only when its extra reference
-  // pictures fit. Audio repair never opens a software video decoder.
+  // Allow extra reference pictures for high-resolution and HDR video.
+  // windowMemory accounts for those buffers before decoding begins.
   int get windowThreads {
     if (audioOnly) return 1;
-    return (video['width'] as int) * (video['height'] as int) > 1920 * 1088
-        ? 4
-        : 2;
+    final pixels = (video['width'] as int) * (video['height'] as int);
+    if (pixels > 1920 * 1088) return 4;
+    return toneMap && pixels >= 1280 * 720 ? 3 : 2;
   }
 
   int get windowMemory {
@@ -171,7 +172,7 @@ class MoviePlan {
         (windowThreads - 1) * pixels * (video['pix_fmt'] == 'yuv420p' ? 2 : 3);
   }
 
-  /// One short, independently seekable fragment. No shell or network input.
+  /// One short fragment from a file or the adapter's bounded loopback input.
   List<String> windowArguments(
     List<String> input,
     String output, {
@@ -204,7 +205,7 @@ class MoviePlan {
       'error',
       if (transport) ...['-copyts', '-start_at_zero'],
       '-filter_threads',
-      windowThreads == 4 ? '2' : '1',
+      windowThreads >= 3 ? '2' : '1',
       if (!audioOnly) ...['-max_pixels', '$maxPixels'],
       if (startMs > lead) ...['-ss', time(startMs - lead)],
       ...input,
