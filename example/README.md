@@ -4,9 +4,11 @@ The example is a vertical Flutter pager. It starts muted and remembers the last 
 
 The fourth clip has two audio tracks, English and Spanish captions, a 90p rendition and a red-to-blue cut at one second. The other clips repeat portrait, landscape and square patterns under different IDs. The footer shows the selected page, display dimensions, selection-to-frame time and native player count. See [controller behavior and platform configuration](../README.md#control-playback-from-flutter).
 
-All commands below start at the repository root. The measurement runner requires an explicit Android emulator serial or the UUID of a booted iOS simulator. It refuses physical-device identifiers and does not auto-select a target.
+All commands below start at the repository root. Set `EMULATOR` to the serial of a running Android emulator, for example `emulator-5580`, and `SIMULATOR` to the UUID of a booted iOS simulator from `xcrun simctl list devices booted`. Run only the commands for your selected virtual target. The measurement runners refuse physical-device identifiers and do not auto-select a target.
 
 ## Set up the workspace
+
+Keep the checkout directory named `flutter_native_video_player`. The example’s Xcode project uses that identity for the local Swift package. On a fresh checkout, the first Android build generates the Gradle wrapper used by the Kotlin tests.
 
 ```sh
 fvm install
@@ -15,13 +17,17 @@ fvm flutter pub get
 (cd example && fvm flutter pub get)
 fvm flutter analyze --no-pub
 fvm flutter test --no-pub
-python3 -m unittest discover -s tool -p 'test_*.py'
-(cd packages/feed_video_compat && fvm flutter test --no-pub)
 (cd example && fvm flutter test --no-pub)
+(cd packages/feed_video_compat && fvm flutter analyze --no-pub)
+(cd packages/feed_video_compat && fvm flutter test --no-pub)
+python3 -B -m unittest discover -s tool -p 'test_*.py'
+if [ ! -x example/android/gradlew ]; then
+  (cd example && fvm flutter build apk --debug --no-pub)
+fi
 (cd example/android && ./gradlew :flutter_native_video_player:testDebugUnitTest)
 ```
 
-Use an Android SDK with API 36 and Java 17 or later. The example uses Xcode on macOS with Swift Package Manager and an iOS simulator. Native XCTest cases are in `ios/RunnerTests`. When running the demonstration outside an integration test, specify the virtual target explicitly.
+Use an Android SDK with API 36 and Java 17 or later. The example uses Xcode on macOS with Swift Package Manager and an iOS simulator. Native XCTest cases are in [example/ios/RunnerTests](ios/RunnerTests). The normal demo uses the core plugin. Integration tests also exercise the optional adapter.
 
 ```sh
 (cd example && fvm flutter run --no-pub -d "$EMULATOR")
@@ -38,12 +44,26 @@ Use an FFmpeg build with x264, x265, libaom, libvpx, Theora, Vorbis, Opus and MP
 
 ```sh
 python3 -m pip install --only-binary=:all: --no-deps --target build/fixture_tools imageio-ffmpeg==0.6.0
-python3 tool/generate_fixtures.py --matrix --ffmpeg build/fixture_tools/imageio_ffmpeg/binaries/ffmpeg-*
+FFMPEG=$(python3 -c 'import sys; sys.path.insert(0, "build/fixture_tools"); import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')
+python3 tool/generate_fixtures.py --matrix --ffmpeg "$FFMPEG"
 ```
 
-An equivalent FFmpeg on PATH also works with `python3 tool/generate_fixtures.py --matrix`. The generator uses animated test patterns and a quiet sine wave. No user media or backend is required.
+With an equivalent FFmpeg on PATH, set `FFMPEG=ffmpeg` and run `python3 tool/generate_fixtures.py --matrix`. The generator uses animated test patterns and a quiet sine wave. No user media or backend is required.
 
 For the four 10-bit PQ and HLG patterns, the generator sets BT.2020 and transfer characteristics after pixel conversion, then checks the first decoded picture with FFmpeg. These are tests of playback with HDR metadata. They do not establish display brightness, tone mapping or HDR color accuracy. The runner checks the SHA-256 of each generated file against the manifest before the matrix runs. The report also compares the logged input IDs against that manifest. If the inputs change, rerun the affected matrices and output checks before rebuilding the report.
+
+## Check progressive network recovery
+
+The `feed` suite checks that a compatible AVC clip still plays and seeks natively with `rangeOrigins` enabled. To exercise [software recovery](../packages/feed_video_compat/README.md#progressive-network-playback), set `VIDEO` to a regular, non-symlink `.mp4`, `.mov` or `.m4v` file with a simple filename, visible motion and one audio track. Choose a clip long enough to span several two-second sections and large enough that playback starts before the server sends the entire file. Android must reject the original and play a reduced-quality stream. An iOS simulator may play the original directly.
+
+```sh
+python3 -B tool/test_range_playback.py android "$EMULATOR" "$VIDEO" --mib-per-second 4
+python3 -B tool/test_range_playback.py ios "$SIMULATOR" "$VIDEO" --mib-per-second 4
+```
+
+The [runner](../tool/test_range_playback.py) serves one file on loopback. Android uses a temporary reverse port on the named emulator. The default run checks first-frame bytes, visible motion, audio selection, natural completion, rebuffering, a seek to 72% and release on a swipe. Android also checks cancellation and expects `FeedFailure.network` when the origin ignores ranges. That rejection is a separate check. Only then is the local file staged for a separate play-through.
+
+Use `--exercise network`, `--exercise seek`, `--exercise local` or Android-only `--exercise guards` to isolate a case. Add `--trace` for the requested byte ranges. The rate limit is per request. `FEED_HTTP_FIRST` counts server writes, including native probing and socket buffering. The `bytes` field in `FEED_RANGE_FIRST` counts only source bytes received by the adapter and stays zero for native playback.
 
 ## Check local files and decoder edges
 
@@ -61,7 +81,7 @@ The [per-file measurements](../docs/local-movies.csv) separate direct playback f
 
 ## Run on virtual devices
 
-Set `EMULATOR` to the serial of a running AVD, for example `emulator-5580`, and `SIMULATOR` to a booted simulator UUID from `xcrun simctl list devices booted`. The runner checks the AVD with a targeted `adb -s` call. It also compares Android crash entries and codec service deaths logged by `init` against the starting logs after each test. Run one platform at a time to reduce contention.
+Generate the matrix before running `all`, `mixed` or the format and output suites. The runner checks the AVD with a targeted `adb -s` call. It also compares Android crash entries and codec service deaths logged by `init` against the starting logs after each test. Run one platform at a time to reduce contention.
 
 ```sh
 python3 tool/test_playback.py android "$EMULATOR" --allow-8k

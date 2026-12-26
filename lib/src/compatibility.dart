@@ -2,8 +2,10 @@ import 'package:flutter/services.dart';
 
 import 'models.dart';
 
-/// Feeds can prewarm neighbours. Movies use one decoder and allow a host to
-/// opt into longer recovery of local files through [FeedMovieCompatibility].
+/// The player pool and preload policy for a selection.
+///
+/// [FeedPlaybackMode.feed] allows adaptive standby and up to three preload
+/// entries. [FeedPlaybackMode.movie] uses one player and at most one neighbor.
 enum FeedPlaybackMode { feed, movie }
 
 enum FeedPreparationStage {
@@ -13,8 +15,10 @@ enum FeedPreparationStage {
   convertingVideo,
 }
 
-/// The fraction is unknown while inspecting the file and before the first
-/// timestamp from the conversion job. Completion is signalled by a new load.
+/// A snapshot of recovery progress for the current selection.
+///
+/// The fraction is `null` during inspection and before the first conversion
+/// timestamp. A virtual stream can open directly after inspection.
 typedef FeedPreparation = ({FeedPreparationStage stage, double? fraction});
 
 enum MovieRecovery { repackage, audio, software }
@@ -41,15 +45,21 @@ abstract interface class FeedMovieCompatibility
   });
 }
 
-/// A finite, random-access local MP4 or Android audio replacement. Ownership
-/// ends on selection, visibility or playback ownership changes.
+/// A finite, random-access MP4 or Android audio replacement.
+///
+/// The controller closes the stream on selection change, background release
+/// or loss of playback ownership. An implementation can read from a local
+/// file or fetch bounded ranges of an approved network source.
 abstract interface class FeedMovieStream {
   int get length;
 
-  /// Return exactly [count] bytes (at most 256 KiB), or null on failure.
+  /// Returns exactly [count] bytes at [offset], or `null` on failure.
+  ///
+  /// Requests are limited to 256 KiB. Throw [FeedPreparationException] to
+  /// report a specific failure such as [FeedFailure.expired].
   Future<Uint8List?> read(int offset, int count);
 
-  /// Revoke pending reads and release resources. Must be idempotent.
+  /// Revokes pending reads and releases resources, even on repeated calls.
   void close();
 }
 
@@ -65,12 +75,14 @@ abstract interface class FeedStreamingCompatibility
   Future<FeedMovieStream?> openMovie(Uri source);
 }
 
-/// On-demand recovery for a single local movie. A software video stream is
-/// an MP4. Android can also merge a PCM WAV stream with the original video.
+/// On-demand recovery for one selection using short sections of media.
+///
+/// A software video stream is an MP4. Android can also merge a PCM WAV
+/// stream with the original local video. [FeedRangeCompatibility] extends
+/// this interface to progressive network sources.
 abstract interface class FeedWindowedCompatibility
     implements FeedStreamingCompatibility {
-  /// The active movie includes an on-demand replacement audio track while
-  /// preserving the compressed video. This also covers audio inside an MP4.
+  /// Whether the stream pairs compressed video with audio made in sections.
   bool get hasWindowedAudio;
 
   /// Inspect container labels without decoding. For silent playback, return

@@ -2,6 +2,8 @@
 
 The example uses the same public Flutter API as a consuming application. Its buttons, menu, caption text, timeline and gestures are Flutter widgets. The [test guide](../example/README.md#test-the-controller) covers the fixtures, commands and Home actions. Only Android emulators and iOS simulators were used.
 
+This report records the controller test runs before the later [4K and local movie checks](local-movies.md) and [progressive network tests](../example/README.md#check-progressive-network-recovery). Test counts, routes and timings below belong to those controller runs.
+
 The verification set contains 126 passing integration cases across 43 runs, including deliberate repeats. It covers two Android API 36 emulator configurations, an iPhone simulator and an iPad simulator. The six extended mixed runs together checked 960 landings from 7,680 rapid requests, plus 960 individual H.264 and HEVC switches. No landing showed the wrong clip. Earlier failures and the changes they prompted are described below.
 
 Static analysis and Android lint passed. The local suites passed 62 core Flutter tests, 10 example tests, 7 adapter tests, 12 Kotlin tests, 14 native iOS tests and 20 Python harness tests. The normal example also launched outside the test runner on both platforms. The iOS simulator build needs the [default local signing step](../example/README.md#set-up-the-workspace) for its optional adapter frameworks.

@@ -1,8 +1,16 @@
 import 'package:flutter/foundation.dart';
 
-/// The primary source is always tried before an explicitly supplied alternative.
+/// A feed entry identified independently of its media URL.
+///
+/// A completed compatibility copy can be reused on selection. Otherwise,
+/// playback starts with [uri] and can fall back to [alternative].
 @immutable
 class FeedVideo {
+  /// Creates an entry with a nonempty [id] and an absolute [uri].
+  ///
+  /// Sources can use HTTP or HTTPS without embedded credentials, or an
+  /// absolute local `file:` or `asset:` path. Each named quality must have
+  /// a nonblank name and a URI distinct from [uri] and the other qualities.
   FeedVideo({
     required this.id,
     required this.uri,
@@ -39,11 +47,12 @@ class FeedVideo {
   final String id;
   final Uri uri;
 
-  /// Optional lower-cost or compatible source, e.g. a local H.264 file.
+  /// An optional fallback source on the same timeline, such as a smaller MP4.
   final Uri? alternative;
 
-  /// Optional named renditions of the same timeline. Only the chosen URL
-  /// crosses the platform channel, even for a very long feed.
+  /// Named renditions of the same timeline available for manual selection.
+  ///
+  /// Only the chosen URL crosses the platform channel.
   final Map<String, Uri> qualities;
 
   Map<String, Object> toMessage([Uri? source]) => {
@@ -152,9 +161,14 @@ class FeedPlayback {
   /// may still be muted. Some stream types have no track information.
   final bool? audioSelected;
 
-  /// True only when audio tracks exist but none can be decoded.
+  /// Whether audio tracks exist but none can be decoded.
   final bool audioUnsupported;
   final int attempts;
+
+  /// Whether this attempt uses a fallback URI, completed copy or virtual stream.
+  ///
+  /// A container repair may preserve the original compressed picture. This
+  /// flag alone cannot identify a video conversion or confirm a visible frame.
   final bool usedAlternative;
   final bool warmHit;
   final bool cacheHit;

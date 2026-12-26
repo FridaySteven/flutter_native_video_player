@@ -56,11 +56,17 @@ Rect? _readCrop(Object? value) {
   return null;
 }
 
-/// One controller per feed. Controllers on the same Flutter engine share
-/// exclusive ownership of the native pool. Selecting a new feed revokes the
-/// previous one, including pending preparations and recovery attempts.
+/// Controls playback for one feed or movie list.
+///
+/// Selecting an entry takes ownership of the Flutter engine's native pool.
+/// The previous controller loses ownership, including pending preparations
+/// and recovery attempts. Call [dispose] when the host route closes.
 class FeedPlayerController extends ValueNotifier<FeedPlayback>
     with WidgetsBindingObserver {
+  /// Creates an idle controller for [videos], which must have unique IDs.
+  ///
+  /// Call [select] to start playback. [mode] controls the playback pool.
+  /// Supply a separate [compatibility] instance to each controller.
   FeedPlayerController({
     required List<FeedVideo> videos,
     this.policy = DecoderPolicy.adaptive,
@@ -84,20 +90,25 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
   final FeedPlaybackMode mode;
   final _preparation = ValueNotifier<FeedPreparation?>(null);
 
-  /// Only the active selection can report progress. Null when no job is live.
+  /// The current preparation stage and progress, or `null` between jobs.
+  ///
+  /// On-demand streams can finish inspection without reporting a percentage.
+  /// Check [FeedPlayback.hasFrame] to confirm a picture is available.
   ValueListenable<FeedPreparation?> get preparation => _preparation;
   bool _loop;
   bool get loop => _loop;
 
-  /// Remember the last position of up to 32 clips by ID and source URL.
+  /// Whether to remember up to 32 positions by video ID and source URI.
   final bool resumeOnReturn;
   final _positions = <(String, Uri), ({int ms, int? token})>{};
 
-  /// Optional, owned by this controller. A new swipe cancels pending conversion.
+  /// The optional recovery adapter owned and disposed by this controller.
   final FeedCompatibility? compatibility;
 
-  /// Called once for an expired remote source. Return a replacement URI
-  /// or null to leave the clip unavailable. Late replies are discarded.
+  /// A callback to replace an expired remote source once per selection.
+  ///
+  /// Return an HTTP or HTTPS URI without credentials, or `null` to decline.
+  /// The controller waits up to eight seconds and ignores superseded replies.
   final Future<Uri?> Function(FeedVideo video)? refreshSource;
 
   static const _channel = MethodChannel('flutter_native_video_player');
@@ -119,7 +130,10 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
   final _preview = _SurfaceNotifier();
   final _outgoing = _SurfaceNotifier();
 
-  /// Normalized visible pixels before rotation. Null uses the whole texture.
+  /// Returns the normalized crop for [frame] before rotation.
+  ///
+  /// A `null` result means the entire texture is visible or the controller
+  /// no longer holds that frame.
   Rect? sourceRectFor(FeedSurface frame) {
     if (_surface.value == frame) return _surface.crop;
     if (_preview.value == frame) return _preview.crop;
@@ -194,17 +208,25 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
   Uri? _replacement;
   Uri? _copy;
   FeedMovieStream? _stream;
+
+  /// Whether the adapter supplies a virtual source for the current selection.
+  ///
+  /// Either playback mode can use a virtual source. Direct native playback
+  /// of a URL and playback of a completed file both leave this `false`.
   bool get isStreamingMovie => _stream != null;
   MovieRecovery? _windowMode;
 
-  /// True for a lower-quality, on-demand video conversion, never a remux.
+  /// Whether the adapter re-encodes local or remote video in short sections.
   bool get isStreamingSoftware =>
       isStreamingMovie && _windowMode == MovieRecovery.software;
 
   bool get _separateAudio =>
       isStreamingMovie && _windowMode == MovieRecovery.audio;
 
-  /// The original compressed picture is paired with on-demand audio.
+  /// Whether a replacement soundtrack is generated in short sections.
+  ///
+  /// The compressed picture is preserved. Use [FeedPlayback.audioSelected]
+  /// to check whether the native player selected an audio track.
   bool get isStreamingAudio =>
       _separateAudio ||
       isStreamingMovie &&
@@ -1416,13 +1438,15 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     );
   }
 
+  /// Restarts the current selection if this controller owns the player pool.
   void retry() {
     _checkAlive();
     if (_owns) _start();
   }
 
-  /// Commits the adjacent entry immediately. A host pager can follow
-  /// [value.index]. Returns false at a boundary or after losing ownership.
+  /// Commits the next entry and updates [FeedPlayback.index] for the pager.
+  ///
+  /// Returns `false` at the end of the feed or after losing ownership.
   bool next() {
     if (!canGoNext) return false;
     settle(_index + 1);
@@ -1943,6 +1967,9 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     _publish(const FeedPlayback());
   }
 
+  /// Releases this controller's playback and clears remembered positions.
+  ///
+  /// Call [select] to start again or [dispose] to release the adapter too.
   void stop() {
     if (_owns) _revoke();
     _rejectedPreloads.clear();

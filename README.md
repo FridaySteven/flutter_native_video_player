@@ -1,16 +1,20 @@
 # Flutter Native Video Player
 
-A reusable short-video feed for Flutter on Android and iOS. Flutter owns scrolling, posters, controls and layout. Kotlin and Swift own playback, buffering, decoding and textures. There is no backend service in this project.
+A Flutter plugin for short-video feeds and local movie playback on Android and iOS. Flutter owns scrolling, posters, controls and layout. Media3 on Android and AVPlayer on iOS handle playback, buffering, decoding and textures.
 
-The [Luma player app](https://github.com/FridaySteven/luma_player) uses this plugin and the [optional compatibility adapter](packages/feed_video_compat) for local movies. For a short-video feed, start with the [example app](example/README.md). See [local movie verification](docs/local-movies.md) for the new 4K, edge, audio and format checks.
+| Use case | Setup |
+|---|---|
+| Play assets, files, progressive URLs or adaptive streams | Start with the [core plugin](#use-in-a-flutter-app) and [example feed][feed-example]. No FFmpeg dependency is required. |
+| Recover a rejected feed clip | Add the [optional adapter](#on-demand-recovery-for-files-and-network-clips). Network recovery requires an explicit opt-in. |
+| Play a local movie library | Use [movie mode](#local-movies) for one playback slot and optional longer preparation. The [Luma player app](https://github.com/FridaySteven/luma_player) uses this setup. |
 
-See the [example feed](example/lib/main.dart), [Flutter controls](example/lib/controls.dart), [controller verification](docs/controller-tests.md), [virtual-device results](docs/playback-results.md), [continuous feed measurements](docs/adaptive-playback.csv), [rendered picture checks](docs/rendered-output.csv) and [isolated original and copy measurements](docs/playback-results.csv).
+[Flutter controls](#control-playback-from-flutter) · [Swipe behavior](#what-happens-on-a-swipe) · [Platform support](#platform-behavior) · [Recovery and limits](#recovery-and-limits) · [Tests and measurements](#verify)
 
 ## Use in a Flutter app
 
-The core package needs only Flutter on the Dart side. It declares Android API 24 and iOS 13 minimums. This workspace uses Flutter 3.44.9 via FVM. The example and clean host build use an iOS 15 deployment target. Choose a deployment target supported by your Xcode installation for every Runner configuration.
+The [core package][core-pubspec] requires Dart `^3.12.2` and Flutter `>=3.44.0`. This workspace pins Flutter 3.44.9 through FVM. The core plugin declares Android API 24 and iOS 13 as minimums. The optional adapter's FFmpeg dependency requires iOS 14. The example targets iOS 15.
 
-Clone this repository beside your Flutter app, then add the relative path below to your app’s `pubspec.yaml`.
+Clone this repository beside your Flutter app. Both packages use local paths. Merge the dependency and any bundled assets into the existing sections of your app’s `pubspec.yaml`.
 
 ```sh
 git clone https://github.com/FridaySteven/flutter_native_video_player.git
@@ -20,9 +24,14 @@ git clone https://github.com/FridaySteven/flutter_native_video_player.git
 dependencies:
   flutter_native_video_player:
     path: ../flutter_native_video_player
+
+flutter:
+  assets:
+    - assets/portrait.mp4
+    - assets/landscape.mp4
 ```
 
-Use one controller per feed. Provide a stable unique ID for every logical entry, even when multiple entries share a media URL. For bundled assets, declare the asset paths in the host's pubspec.
+For the sample below, copy [portrait.mp4][portrait-clip] and [landscape.mp4][landscape-clip] into your app’s `assets/` directory. Run `flutter pub get` in the app, or `fvm flutter pub get` if it uses FVM. Use one controller per feed and a stable, unique ID for each entry, even when entries share a URL.
 
 ```dart
 import 'package:flutter/material.dart';
@@ -81,10 +90,10 @@ class _VideoFeedState extends State<VideoFeed> {
 ```
 
 - For a progressive URL, stream or device file, use `FeedVideo(id: id, uri: uri)`. Use HTTPS for remote media. HTTP follows the host's platform network policy. File URLs must be readable by the host. Use the `.m3u8` or `.mpd` extension for adaptive manifests.
-- Set `alternative` to an existing rendition when available. Use `refreshSource` on the controller to supply one replacement URL for an expired source. Failed refreshes and stale responses stay scoped to their original selection.
-- Call `replaceVideos` to append or reorder entries, then update the Flutter page list. An unchanged active ID and URI keep playing. Removing the active ID stops playback. Updating the source under that ID reopens it.
+- Set `alternative` to an existing fallback rendition. Use `qualities` for renditions the viewer can select. Use `refreshSource` to supply a replacement HTTP or HTTPS URL for an expired source. The controller allows one refresh per selection, waits up to eight seconds and discards late replies.
+- Call `replaceVideos` to append or reorder entries, then align the pager with `feed.value.index` if an entry is still selected. Removing the active ID stops playback. Changing its primary URI or alternative, or removing the selected rendition URI, normally reopens the clip. During an [explicit scroll hold](#what-happens-on-a-swipe), these changes stop playback until you select a page.
 - Pause or stop when another route covers the feed. A second controller taking ownership revokes the first on the same engine. Dispose the controller with the route.
-- Listen to `feed.value` for phase, failure, position, buffer, first-frame timing, displayed size, frame counters, player count, source and preload diagnostics. `NativeVideoSurface` listens only to texture and preview changes. Show a poster until a matching frame exists. A failure can show a retry affordance without obstructing the pager.
+- Listen to `feed` and read `feed.value` for phase, failure, position, buffer, first-frame timing, displayed size, frame counters, player count and preload diagnostics. `NativeVideoSurface` follows the active, preview and outgoing frames. It shows the placeholder until a frame matches its `videoId`.
 
 ## Control playback from Flutter
 
@@ -95,18 +104,18 @@ Use one `FeedPlayerController` for the entire pager. It is a `ValueListenable<Fe
 | Start and pause | `select(i, autoplay: false)`, `play()`, `pause()`, `togglePlayPause()`, `replay()` | Replay starts the current seekable clip at zero on the same player. Toggle also replays an ended clip or retries a failed one. Use `playWhenReady` for forward play intent during buffering and `value.isPlaying` for actual playback. |
 | Resume when opening | `select(i, initialPosition: savedTime)` | Pass a nonnegative `Duration` within the video. The native player opens at that position with the requested autoplay, mute and loop state. This overrides the controller’s remembered position for this selection. Use `seekTo` for an already active item. |
 | Move in time | `seekTo(time)`, `seekForward([by])`, `seekBackward([by])` | Relative jumps default to 10 seconds. Rapid jumps add up and clamp to a known duration. Check `value.isSeekable`. |
-| Change speed | `setSpeed(rate)`, `fastForward([rate])`, `endFastForward()` | Normal speed is 0.25–3×. A long press can temporarily use 2×. Release, pause or cancellation restores the chosen speed. |
+| Change speed | `setSpeed(rate)`, `fastForward([rate])`, `endFastForward()` | Normal speed is 0.25–3×. Temporary speed must be above 1× and at most 3×. It defaults to 2×. Call `endFastForward()` on release or gesture cancellation. Pausing also restores the chosen speed. |
 | Adjust sound | `setVolume(level)`, `mute()`, `unmute()`, `toggleMute()` | Volume ranges from 0 to 1. Unmute restores the last nonzero level. Read `volume` and `muted`. |
 | Repeat | `setLooping(enabled)`, `loop` | Applies immediately and carries across selections. Looping defaults to on. |
 | Navigate | `canGoNext`, `canGoPrevious`, `next()`, `previous()` | Both methods return false at the boundary. On success move the Flutter pager to `feed.value.index`. Set `resumeOnReturn: true` to remember positions for up to 32 ID and URI pairs. |
 | Mark a cue | `await readPosition()` | Reads the native clock once without pausing. Returns a nullable duration. Use `value.position` for ordinary progress updates. |
 | Inspect frames | `await stepForward()`, `await stepBackward()`, `await playReverse([rate])` | Stepping pauses. Rewind is silent, accepts 0.25–3×, stops at zero and exposes `value.isReversing`. Use `play()` to resume forward. |
 | Preview a seek | `await thumbnailAt(time, maxSize: 240)` | Returns a JPEG as `Uint8List?`. The maximum edge must be 32–512 pixels. Show the time alone if unavailable. |
-| Manage resources | `trimMemory()`, `retry()`, `stop()`, `dispose()` | Trim drops speculative work. Stop releases the pool and clears saved positions. Select an index again to restart. Dispose ends the controller's lifetime. |
+| Manage resources | `trimMemory()`, `retry()`, `stop()`, `dispose()` | Trim drops speculative work and can cancel an active preparation with `FeedFailure.memoryPressure`. Retry restarts the current selection. Stop releases the pool and clears saved positions. Select an index again to restart. Dispose ends the controller's lifetime. |
 
 Steps and reverse return whether the command was accepted. The displayed picture arrives asynchronously. Android uses local presentation timestamps for steps and rate-based estimates when timestamps are unavailable. AVPlayer uses native stepping and reverse rates when supported. Both engines can fall back to paced seeks. Variable-rate video, long keyframe intervals and remote streams can limit precision and cadence.
 
-The [example slider](example/lib/controls.dart) samples a drag and seeks once on release. Preview requests are best effort for seekable AVC and HEVC up to 1920 × 1088 pixels by area. A preview can use a short-lived system image decoder. It releases the spare playback slot first. Memory pressure, excessive heat, a superseding request, an unsupported source or a swipe can return null. Android also requires the active decoder to report support for at least two simultaneous instances. It uses the progressive playback cache and bounds the bytes, range changes and time spent on each remote preview.
+The [example slider][example-controls] samples a drag and seeks once on release. Preview requests are best effort for seekable AVC and HEVC up to 1920 × 1088 pixels by area. A preview can use a short-lived system image decoder. It releases the spare playback slot first. Memory pressure, excessive heat, a superseding request, an unsupported source or a swipe can return null. Android also requires the active decoder to report support for at least two simultaneous instances. It uses the progressive playback cache and bounds the bytes, range changes and time spent on each remote preview.
 
 ### Audio tracks, captions and quality
 
@@ -135,11 +144,11 @@ For fixed files pass an optional `qualities: {'360p': smallerUri}` to `FeedVideo
 
 Both features are off by default. Hosts opt in to each platform's system capabilities. In-app UI stays in Flutter. Android supplies the required media notification and each OS draws its own picture-in-picture window.
 
-- Check `await feed.isPictureInPictureSupported()` and handle a false return from `await feed.enterPictureInPicture()`. Watch `feed.isInPictureInPicture` for actual transitions. Use `await feed.exitPictureInPicture()` to request a return. Android PiP shows the host Activity, so hide Flutter overlays while the window is small. AVKit uses the same AVPlayer as the texture.
+- After selecting a clip, check `await feed.isPictureInPictureSupported()`. Wait for a frame before calling `await feed.enterPictureInPicture()` and handle a false return. Watch `feed.isInPictureInPicture` for actual transitions. Use `await feed.exitPictureInPicture()` to request a return. Android PiP shows the host Activity, so hide Flutter overlays while the window is small. AVKit uses the same AVPlayer as the texture.
 - Call `await feed.setBackgroundAudio(true)` while an audible clip is playing in the foreground. Inspect `feed.backgroundAudioEnabled`. Disable with `setBackgroundAudio(false)`. Pause, mute, end of playback, source replacement, swipe and disposal cancel background audio. The session depends on the owning Flutter engine. It does not restart after app termination.
 - Unsupported devices, missing host declarations and denied requests leave foreground playback available. Android can report device PiP capability even if the Activity does not declare support. Always check the entry result.
 
-For [Android PiP](https://developer.android.com/develop/ui/views/picture-in-picture) on API 26+, set `android:supportsPictureInPicture="true"` on the Flutter Activity. Keep Flutter's configuration change handling. For [background media playback](https://developer.android.com/develop/background-work/services/fgs/service-types#media), add the following permissions under `manifest` and the service inside the existing `application`, as in the [example manifest](example/android/app/src/main/AndroidManifest.xml).
+For [Android PiP](https://developer.android.com/develop/ui/views/picture-in-picture) on API 26+, set `android:supportsPictureInPicture="true"` on the Flutter Activity. Keep Flutter's configuration change handling. For [background media playback](https://developer.android.com/develop/background-work/services/fgs/service-types#media), add the following permissions under `manifest` and the service inside the existing `application`, as in the [example manifest][android-manifest].
 
 ```xml
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -156,15 +165,20 @@ For [Android PiP](https://developer.android.com/develop/ui/views/picture-in-pict
 
 For a custom Android notification icon, set `android:icon` on the service to the host app's white-on-transparent drawable. The service uses the system play icon when no icon is specified.
 
-On iOS, enable **Background Modes → Audio, AirPlay, and Picture in Picture** for the host target. This adds `audio` to `UIBackgroundModes` in [Info.plist](example/ios/Runner/Info.plist). See [Apple's custom player guide](https://developer.apple.com/documentation/avkit/adopting-picture-in-picture-in-a-custom-player). While an opt-in is active the plugin requests the playback audio session and movie playback mode. It restores the previous category, mode and options on exit if the host has left them unchanged.
+On iOS, enable **Background Modes → Audio, AirPlay, and Picture in Picture** for the host target. This adds `audio` to `UIBackgroundModes` in [Info.plist][ios-plist]. See [Apple's custom player guide](https://developer.apple.com/documentation/avkit/adopting-picture-in-picture-in-a-custom-player). While an opt-in is active the plugin requests the playback audio session and movie playback mode. It restores the previous category, mode and options on exit if the host has left them unchanged.
 
 ## What happens on a swipe
+
+If the destination index or URL is unknown, call `holdForScroll()` once when the drag starts. This silences the current clip, cancels pending recovery and keeps matching pictures visible without a timer. Skip intermediate selections. Call `select(finalIndex)` when the destination is ready, even if the drag returns to the same page. Call `stop()` on cancellation. Backgrounding during this hold also stops playback. A held picture survives a list update only while its ID, primary URI and alternative still match.
+
+When every URL is known, follow the example’s `select(index, scrolling: true)` and `settle(index)` flow.
 
 1. The first moving selection pauses the outgoing slot and invalidates prior events. More page changes replace the pending index. An explicit settle commits the index immediately. An 80 ms timer covers missed settle notifications.
 2. A prepared neighbor may show its silent first frame while dragging. The outgoing cell can retain its own paused frame at the same time. Each page paints only its own texture, and the held frame is cleared at commit or under pressure. With `resumeOnReturn`, the pool reuses the exact paused picture when it still belongs to the saved selection. If that slot was recycled or a seek was still pending, the clip reopens at the saved position.
 3. `DecoderPolicy.adaptive` keeps one active player and permits at most one muted standby for light H.264 media. Both clips must pass eligibility checks. Low memory, heat, power saving, unknown frame rate or unsupported hardware keep it on one player. `DecoderPolicy.single` explicitly prohibits the second player. Compressed preloading remains available in both modes.
 4. Once the active clip is delivering frames and has buffer headroom, native code prioritizes the next direction, the reverse neighbor, then an additional forward entry. The window holds at most three neighbors. Constrained targets use two, and metered remote playback uses one. When promoting a standby, the pool keeps a usable reverse frame for at least 450 ms before preparing ahead. After two consecutive one-page commits in the same direction that window drops to 160 ms.
-5. The player drops speculative work on pressure. Backgrounding releases native resources by default. Foregrounding restores the selected position and respects manual pause. Active system playback keeps just the current clip. App audio interruptions pause playback.
+5. A burst of dropped frames suspends speculative work. For a feed clip up to 1920 × 1088 pixels by area, two steady intervals on the same texture can restore one compressed neighbor while keeping a single player. A second burst, a manual trim or an OS memory warning disables this recovery for the selection. Virtual streams and movie mode skip it.
+6. Backgrounding releases native resources by default. Foregrounding restores the selected position and respects manual pause. Active system playback keeps just the current clip. App audio interruptions pause playback.
 
 Repeated explicit settles can outrun Android decoder startup. On a single active player, a switch during the first 100 ms of an unfinished opening or a newly allocated decoder starts a short wait. Only the latest selection starts after 80 ms without another request. A 450 ms deadline keeps a continuous stream of changes moving. If a pending start was superseded, new selections within the next 500 ms use the same guard. Reusing an established decoder does not restart its allocation clock.
 
@@ -187,9 +201,9 @@ Use versioned URLs for replaceable media. Android's disk cache can retain bytes 
 
 ### Recovery and limits
 
-Treat the [media_kit format list](https://github.com/media-kit/media-kit) as a reference when choosing test cases. A video codec and its container are separate compatibility decisions. For example, the iOS simulator opened the H.264 track from an MKV after the adapter copied it into MP4. [Media3 uses the platform's decoders by default](https://developer.android.com/media/media3/exoplayer/supported-formats). The [measurements](docs/playback-results.md) apply to the named virtual targets and specific files.
+Treat the [media_kit format list](https://github.com/media-kit/media-kit) as a reference when choosing test cases. A video codec and its container are separate compatibility decisions. For example, the iOS simulator opened the H.264 track from an MKV after the adapter copied it into MP4. [Media3 uses the platform's decoders by default](https://developer.android.com/media/media3/exoplayer/supported-formats). The [measurements][playback-report] apply to the named virtual targets and specific files.
 
-The native player tries the original unless a compatibility copy is already available. Android prefers fully supported tracks. If none qualify, the active player can try hardware for clear AVC, HEVC, VP9 or AV1 up to 4096 × 2304 in either orientation at up to 60 fps or an unspecified rate. The decoder must still support the profile and picture size. [Media3 distinguishes functional support from performance](https://developer.android.com/reference/androidx/media3/exoplayer/mediacodec/MediaCodecInfo). Standby players never take this extra step. On constrained devices and emulators the player checks [AV1 bit depth](https://aomediacodec.github.io/av1-isobmff/) before admitting software decoding. iOS checks playability and video tracks before opening progressive media.
+On selection the controller checks for a completed compatibility copy, then opens the original if none is available. Android prefers fully supported tracks. If none qualify, the active player can try hardware for clear AVC, HEVC, VP9 or AV1 up to 4096 × 2304 in either orientation at up to 60 fps or an unspecified rate. The decoder must still support the profile and picture size. [Media3 distinguishes functional support from performance](https://developer.android.com/reference/androidx/media3/exoplayer/mediacodec/MediaCodecInfo). Standby players never take this extra step. On constrained devices and emulators the player checks [AV1 bit depth](https://aomediacodec.github.io/av1-isobmff/) before admitting software decoding. iOS checks playability and video tracks before opening progressive media.
 
 Android uses the [SurfaceTexture transform](https://developer.android.com/reference/android/graphics/SurfaceTexture#getTransformMatrix(float%5B%5D)) to keep padding outside the sampled picture. On iOS the plugin checks the clean aperture and AVC or HEVC parameter sets against the decoded dimensions. Only padded buffers receive a texture crop. Use `NativeVideoSurface` for automatic cropping or read `controller.sourceRectFor(frame)` before rotation if drawing your own texture.
 
@@ -213,24 +227,72 @@ A stalled or frozen active stream can get one fresh single-player retry. A dead 
 
 If Media3 [times out while releasing a player](https://developer.android.com/reference/androidx/media3/exoplayer/ExoTimeoutException), the plugin avoids the last configured video decoder for 30 seconds on that Flutter engine. Named C2 and OMX decoders from the same provider can share a service, so the pause applies to that provider's video decoders. A different native decoder may still play the original. The pool disables standby and preview decoding during this interval. Audio selection is unchanged. The list holds at most four recent failures.
 
-For local file URIs in a short feed, the [optional adapter](packages/feed_video_compat/README.md) can use the on-demand paths below within its shorter budgets. It waits for a rejection before indexing a feed file. Bundled assets, permitted downloads and remaining unsupported layouts can use a temporary MP4. The original is retained. Conversion takes time and changes quality. The core player never requires FFmpeg. Virtual testing cannot guarantee instantaneous startup, all codecs, native-resolution 8K, HDR color accuracy or crash-free operation on every device.
+### On-demand recovery for files and network clips
+
+Add the [optional compatibility package][adapter-guide] to the host. Give each controller its own adapter. Use `LocalVideoCompatibility()` for local files and bundled assets. For network recovery, list the HTTPS origins you trust, including any non-default port. Replace the example origin and clip path with your own.
+
+```dart
+import 'package:feed_video_compat/feed_video_compat.dart';
+import 'package:flutter_native_video_player/flutter_native_video_player.dart';
+
+final origin = Uri.parse('https://media.example.org');
+final adapter = LocalVideoCompatibility(rangeOrigins: {origin});
+final player = FeedPlayerController(
+  videos: [FeedVideo(id: 'clip', uri: origin.resolve('/video.mp4'))],
+  compatibility: adapter,
+)..select(0);
+```
+
+Native playback and a supplied `alternative` take priority over software recovery. The adapter can convert eligible `file:` clips and rejected progressive MP4 or MOV URLs one section at a time. The defaults are 512 MiB and ten minutes for on-demand conversion. Bundled assets need a completed temporary copy, limited by default to 64 MiB and 45 seconds.
+
+For network recovery, the server must return valid `206 Partial Content` responses. A nonempty `rangeOrigins` disables whole-file downloads by the adapter, including when a range request fails. Native players still make their own requests. During software playback, `adapter.networkBytes` counts only the compressed bytes fetched by the adapter.
+
+Software recovery uses one playback slot and can reduce resolution, frame rate and dynamic range. Check `player.isStreamingSoftware` and `adapter.toneMapped` while the stream is active. The adapter preserves the original. Throughput, device speed and temperature can affect playback.
 
 ## Local movies
 
-The default `FeedPlaybackMode.feed` keeps the existing short-clip limits and adaptive pool. For a movie library, select `FeedPlaybackMode.movie` and pass a [movie adapter](packages/feed_video_compat/README.md). The controller admits one active player and sends at most one neighbour for compressed preloading. The host can listen to `controller.preparation` to display the current step and progress. Leaving the selection revokes that job and its late callbacks.
+The default `FeedPlaybackMode.feed` allows adaptive pooling. Set `mode: FeedPlaybackMode.movie` to use one active player and at most one neighbor for compressed preloading. Pass [`LocalVideoCompatibility.movie()`][movie-setup] to enable longer local recovery. The controller mode controls the player pool and the adapter constructor sets the preparation limits.
 
-Playback starts with the original. After a native rejection the [optional adapter](packages/feed_video_compat/README.md) can repair mismatched MP4 labels, expose indexed Matroska video as MP4, supply a replacement soundtrack or convert short sections of unsupported video as needed. Media3 and AVFoundation request bounded ranges from the selection owner. The core plugin has no network listener or transcoder dependency.
+After a native rejection the adapter can repair mismatched MP4 labels, expose indexed Matroska video as MP4, supply a replacement soundtrack or convert short sections of unsupported video. Media3 and AVFoundation request bounded ranges from the selection owner. Listen to `controller.preparation` for the current step. Its fraction can be null during inspection. A new selection cancels the job and discards late callbacks.
+
+If native and indexed playback both fail, the adapter prefers a compatible container rewrite for clips up to 45 seconds and 64 MiB. Beyond either limit it tries on-demand video first when eligible and enabled. Other layouts can still need a completed stream copy or software conversion. With sound enabled, the controller can try one repair of an unsupported local soundtrack. Inspect `FeedPlayback.audioUnsupported` and `audioSelected` separately. A missing track alone does not establish a decoding failure.
+
+Set `adapter.allowSoftwareVideo = false` to keep container and audio repairs while disabling new video encodes. A playable movie keeps its current decoder under load when no lighter source is available. Handle `FeedFailure.storage`, `FeedFailure.thermal` and `FeedFailure.memoryPressure` separately so a temporary resource shortage does not appear as an unsupported format.
+
+### Identify the active source
+
+These flags apply in both feed and movie modes. Check `controller.value.hasFrame` before counting a successful opening. A terminal `FeedPhase.failed` is a rejection.
 
 | Controller flag | What is playing |
 |---|---|
-| `isStreamingMovie` | An on-demand local stream. This includes both routes below and original-quality container repairs. |
-| `isStreamingAudio` | The adapter supplies short sections of stereo PCM alongside the original compressed video, either inside a virtual MP4 or as a separate WAV on Android. |
+| `isStreamingMovie` | A virtual source supplied by the adapter, including local container repairs, replacement audio and local or network software streams. Ordinary native HTTP, HLS and DASH playback leave this false. |
+| `isStreamingAudio` | The adapter converts a soundtrack in short sections while preserving the compressed video, either inside a virtual MP4 or as a separate WAV on Android. |
 | `isStreamingSoftware` | The adapter is decoding and re-encoding short sections at up to 854 pixels on the long edge and 30 fps. Supported HDR inputs are tone-mapped to SDR on this route. |
 
-If native and indexed playback both fail, the adapter prefers a compatible container rewrite for clips up to 45 seconds and 64 MiB. Beyond either limit it tries on-demand video first when eligible and enabled. Other layouts can still need a completed stream copy or software conversion. Missing audio differs from a present, undecodable track. Movie mode requests one audio repair when sound is enabled and keeps a playable picture if that repair fails. Inspect `FeedPlayback.audioUnsupported` and `audioSelected` separately. A service crash skips the same bitstream, and memory pressure prevents conversion.
-
-An app can turn off video conversion with `adapter.allowSoftwareVideo = false` while keeping stream copy and audio repair. A slow but playable movie keeps its current decoder when there is no allowed lighter source. Handle `FeedFailure.storage`, `FeedFailure.thermal` and `FeedFailure.memoryPressure` separately so a temporary resource shortage does not appear as an unsupported format.
+`controller.value.usedAlternative` covers a supplied fallback, a completed copy or a virtual stream. It cannot tell you whether picture quality changed. For a completed copy, `adapter.isRemuxed(output)` identifies a preserved video bitstream. Completed copies leave all three streaming flags false.
 
 ## Verify
 
-See [the harness guide](example/README.md) and [local movie verification](docs/local-movies.md) for setup, public samples, generated media, test thresholds and virtual-device commands. The reports distinguish native playback, degraded playback, rejected inputs and explicitly prepared files.
+Start with the [example and test commands][example-guide], including `tool/test_range_playback.py` for progressive network recovery. The reports record separate runs on specific virtual devices. They distinguish original playback, container repairs, reduced-quality playback and rejected inputs.
+
+- [Controller checks][controller-checks] cover the [Flutter controls][example-controls], gestures, preloading and lifecycle.
+- [Feed measurements][playback-report] include [continuous playback][adaptive-results], [rendered output][output-results] and [isolated originals and copies][playback-results].
+- [Local movie checks][movie-checks] cover 4K playback, cropping, seeks, audio recovery and [per-file results][movie-results].
+
+[feed-example]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/example/lib/main.dart
+[core-pubspec]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/pubspec.yaml
+[portrait-clip]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/example/assets/portrait.mp4
+[landscape-clip]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/example/assets/landscape.mp4
+[example-controls]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/example/lib/controls.dart
+[android-manifest]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/example/android/app/src/main/AndroidManifest.xml
+[ios-plist]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/example/ios/Runner/Info.plist
+[playback-report]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/docs/playback-results.md
+[adapter-guide]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/packages/feed_video_compat/README.md
+[movie-setup]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/packages/feed_video_compat/README.md#local-movie-playback
+[example-guide]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/example/README.md
+[controller-checks]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/docs/controller-tests.md
+[adaptive-results]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/docs/adaptive-playback.csv
+[output-results]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/docs/rendered-output.csv
+[playback-results]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/docs/playback-results.csv
+[movie-checks]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/docs/local-movies.md
+[movie-results]: https://github.com/FridaySteven/flutter_native_video_player/blob/main/docs/local-movies.csv

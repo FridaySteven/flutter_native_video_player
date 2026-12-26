@@ -1,9 +1,13 @@
 ## Unreleased
 
+- Added `holdForScroll()` to pause a feed until the host knows the final page or URL. Matching pictures can stay visible across list changes during the hold.
+- Light feed clips can resume one compressed preload after a brief burst of frame drops. A second burst or a memory warning keeps preloading off for that selection.
+- Added on-demand software playback for eligible local and remote feed videos. The [default limits](packages/feed_video_compat/README.md#recovery-limits) are 512 MiB and ten minutes for section-by-section conversion, and 64 MiB and 45 seconds for completed feed copies.
+- Added [HTTP range recovery](packages/feed_video_compat/README.md#progressive-network-playback) for approved origins. Android bounds native range requests on eligible URLs. The adapter rejects invalid ranges without starting a whole-file download. Hosts can inspect `networkBytes` during playback.
 - Android tries a compatible hardware decoder when a stream exceeds its published level or performance rating. The active player can open more 4K60 originals while retaining profile, size, memory, and standby checks.
 - Android now samples the decoder's crop and rotation through SurfaceTexture. iOS reconciles AVC and HEVC parameter sets with the container and clips padded textures before rotation.
 - The local movie adapter repairs inconsistent MP4 labels, supports additional Matroska layouts up to 4K60, and supplies short sections of software-decoded movies on demand. Both platforms can replace certain unsupported soundtracks while playing the original picture.
-- Added real-file, edge-pixel, audio, seek, cancellation, and sustained playback checks. See [the verification notes](docs/local-movies.md).
+- Added real-file, edge-pixel, audio, seek, cancellation, and sustained playback checks. See the [local movie verification notes](docs/local-movies.md) and [progressive network test](example/README.md#check-progressive-network-recovery).
 
 - Added seekable local movie streams to Media3 and AVFoundation. The optional adapter indexes compatible legacy HEVC Matroska movies and decodes 5.1 AC-3 on demand without preparing a movie file.
 

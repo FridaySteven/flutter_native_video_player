@@ -1,6 +1,8 @@
 # Local movie playback checks
 
-The iPhone and Android virtual devices run the Flutter example with one playback slot and a file URI per movie. The tests log the first frame, decoder, dimensions, rendered and dropped frames, selected audio, and any preparation stages. The [runner](../tool/test_local_movies.py) stages each sample in the example's private temporary directory, checks the selected device type and compares Android crash signals before and after each run. Media is excluded from the repository and the app bundle.
+The iPhone and Android virtual devices run the Flutter example with one playback slot and a file URI per movie. The tests log the first frame, decoder, dimensions, rendered and dropped frames, selected audio, and any preparation stages. The [runner](../tool/test_local_movies.py) stages each sample in the example's private temporary directory, checks the selected device type and compares Android crash signals before and after each run. The external samples stay outside the repository and app bundle.
+
+The [earlier feed measurements](playback-results.md) predate the Android 4K60 changes below. The local results here cover file playback. For HTTP byte ranges, use the separate [progressive network test](../example/README.md#check-progressive-network-recovery).
 
 ## What changed
 
