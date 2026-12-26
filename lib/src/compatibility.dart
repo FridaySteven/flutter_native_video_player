@@ -89,6 +89,18 @@ abstract interface class FeedWindowedCompatibility
   });
 }
 
+/// Opt-in recovery of progressive network video using bounded reads.
+///
+/// An unsuccessful range stream must never trigger a whole-file download.
+abstract interface class FeedRangeCompatibility
+    implements FeedWindowedCompatibility {
+  /// Checks whether [source] is eligible for range recovery without doing I/O.
+  ///
+  /// The controller also calls this when building the native preload window.
+  /// Implementations must validate the origin before starting any requests.
+  bool usesNetworkWindows(Uri source);
+}
+
 /// Native headroom for work in the app's temporary directory. This query
 /// never creates a player or changes the current playback owner.
 /// Use free space only to admit or stop writes. Keep the result on-device.

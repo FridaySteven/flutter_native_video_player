@@ -171,6 +171,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
   bool _manualVariant = false;
   bool _held = false;
   bool _alternative = false;
+  bool _triedAlternative = false;
   bool _retried = false;
   bool _refreshed = false;
   bool _recovering = false;
@@ -179,6 +180,9 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
   bool _downgraded = false;
   bool _triedAudio = false;
   bool _triedVideoWindows = false;
+  // Don't immediately preload a rejected original as a neighbour when
+  // the user swipes away from its software stream.
+  final _rejectedPreloads = <Uri>{};
   bool _rejectedRemux = false;
   bool _checkedMissingAudio = false;
   Object? _audioInspection;
@@ -244,9 +248,18 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
 
   bool get _canPrepare => compatibility != null && (_copy == null || _remuxed);
 
+  bool get _hasAlternative {
+    final uri = _video.alternative;
+    return !_alternative &&
+        !_triedAlternative &&
+        uri != null &&
+        uri != _video.uri &&
+        uri != _replacement;
+  }
+
   bool get _canDowngrade {
     if (_rendition != null || _manualVariant) return true;
-    if (!_alternative && _video.alternative != null) return true;
+    if (_hasAlternative) return true;
     if (isStreamingMovie || _alternative && !_remuxed) return false;
     // Keep the current decoder running if no cheaper source is allowed.
     // Reopening the same picture interrupts playback without reducing load.
@@ -255,7 +268,9 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     // A burst of 4K drops does not make decoding and encoding the same
     // pictures in software cheaper. Keep the working movie and its clock.
     // An actual freeze still goes through the watchdog.
-    if (adapter is FeedWindowedCompatibility && _video.uri.scheme == 'file') {
+    if (adapter is FeedWindowedCompatibility && _video.uri.scheme == 'file' ||
+        adapter is FeedRangeCompatibility &&
+            adapter.usesNetworkWindows(_replacement ?? _video.uri)) {
       return false;
     }
     return mode != FeedPlaybackMode.movie ||
@@ -477,7 +492,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     _initialPositionMs = null;
     _resumeMs = initial ?? resume?.ms ?? 0;
     _rendition = null;
-    _retried = _alternative = _refreshed = _reconnected = false;
+    _retried = _triedAlternative = _refreshed = _reconnected = false;
     _preloads = _Preloads.normal;
     _downgraded = false;
     _triedAudio = _triedVideoWindows = _rejectedRemux = false;
@@ -494,6 +509,18 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     );
   }
 
+  Map<String, Object> _itemMessage(FeedVideo video, Uri? source) {
+    final message = video.toMessage(source);
+    final uri = source ?? video.uri;
+    final adapter = compatibility;
+    if ((uri.isScheme('https') || uri.isScheme('http')) &&
+        adapter is FeedRangeCompatibility &&
+        adapter.usesNetworkWindows(uri)) {
+      message['range'] = true;
+    }
+    return message;
+  }
+
   Map<String, Object> _window() {
     final limit = switch (_preloads) {
       _Preloads.normal => 3,
@@ -503,13 +530,16 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     final near = _index + _direction;
     final back = _index - _direction;
     final far = _index + 2 * _direction;
-    bool valid(int i) => i >= 0 && i < _videos.length;
+    bool valid(int i) =>
+        i >= 0 &&
+        i < _videos.length &&
+        !_rejectedPreloads.contains(_videos[i].uri);
     final adapter = compatibility;
     Map<String, Object> neighbor(FeedVideo video) {
       final hint = adapter is FeedPreloadCompatibility
           ? adapter.peek(video.uri)
           : null;
-      return video.toMessage(_localCopy(video.uri, hint));
+      return _itemMessage(video, _localCopy(video.uri, hint));
     }
 
     return {
@@ -604,7 +634,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       }
     });
     _send('activate', {
-      'item': _video.toMessage(source),
+      'item': _itemMessage(_video, source),
       if (_separateAudio) 'audioBytes': _stream!.length,
       'play': _shouldPlay,
       'loop': loop,
@@ -687,6 +717,8 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
             bytes?.length == count) {
           return bytes;
         }
+      } on FeedPreparationException catch (error) {
+        if (_current(token) && identical(stream, _stream)) _fail(error.reason);
       } on Exception {
         // Native read failure returns to ordinary local recovery.
       }
@@ -704,6 +736,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     if (kind == 'online') {
       if (!_reconnected && value.failure == FeedFailure.network) {
         _reconnected = true;
+        _triedVideoWindows = false;
         _load();
       }
       return;
@@ -789,6 +822,9 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
         _firstFrame == null) {
       _firstFrame = _firstFrameClock.elapsed;
       _firstFrameClock.stop();
+      if (!isStreamingMovie && !_alternative && _rendition == null) {
+        _rejectedPreloads.remove(_video.uri);
+      }
       final adapter = compatibility;
       if (mode == FeedPlaybackMode.movie &&
           !isStreamingMovie &&
@@ -1003,6 +1039,10 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       // playback. An indexed movie may have failed container admission too.
       final sound = _triedAudio;
       _closeMovie();
+      if (_video.uri.isScheme('https') || _video.uri.isScheme('http')) {
+        _finishNetworkStream(token, issue);
+        return;
+      }
       if (issue == FeedFailure.memoryPressure || issue == FeedFailure.thermal) {
         _finish(issue);
       } else {
@@ -1041,10 +1081,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     final canSwitch =
         issue == FeedFailure.rendering &&
         _firstFrame == null &&
-        ((!_alternative &&
-                _video.alternative != null &&
-                _video.alternative != _video.uri) ||
-            _canPrepare);
+        (_hasAlternative || _canPrepare);
     if (issue == FeedFailure.expired &&
         !_refreshed &&
         !_alternative &&
@@ -1071,6 +1108,17 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     }
   }
 
+  void _finishNetworkStream(int token, FeedFailure issue) {
+    if (issue == FeedFailure.expired && !_refreshed && refreshSource != null) {
+      _refreshed = true;
+      _triedVideoWindows = false;
+      _pending();
+      unawaited(_refresh(token));
+    } else {
+      _finish(issue);
+    }
+  }
+
   Future<void> _refresh(int token) async {
     try {
       final fresh = await refreshSource!(
@@ -1081,6 +1129,9 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
           ['https', 'http'].contains(fresh.scheme) &&
           fresh.userInfo.isEmpty &&
           fresh.host.isNotEmpty) {
+        // A range request for the original can expire after the alternate
+        // already failed. Reopen the refreshed source without retrying it.
+        _alternative = false;
         _replacement = fresh;
         _load();
         return;
@@ -1104,11 +1155,8 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
   void _alternativeOrFinish(FeedFailure issue, {Uri? failedRendition}) {
     // A host can offer the same lower-cost URL in both its quality menu
     // and its fallback. Do not try it again after a resource failure.
-    if (!_alternative &&
-        _video.alternative != null &&
-        _video.alternative != failedRendition &&
-        _video.alternative != _video.uri) {
-      _alternative = true;
+    if (_hasAlternative && _video.alternative != failedRendition) {
+      _triedAlternative = _alternative = true;
       _retried = false;
       _load();
       return;
@@ -1138,7 +1186,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
 
   // A successful result is handed off exactly once. Every asynchronous
   // boundary rechecks the selection before trying another decoder or source.
-  Future<bool> _tryLocalStream(
+  Future<bool> _tryMovieStream(
     int token,
     Uri source,
     FeedStreamingCompatibility adapter,
@@ -1211,6 +1259,37 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     try {
       final source = _replacement ?? _video.uri;
       final adapter = compatibility!;
+      if ((source.isScheme('https') || source.isScheme('http')) &&
+          adapter is FeedRangeCompatibility &&
+          adapter.usesNetworkWindows(source)) {
+        // A network source is never handed to the local indexer. Reuse
+        // the same stream handoff and generation checks as a local file.
+        _rejectedPreloads.add(_video.uri);
+        if (_rejectedPreloads.length > 8) {
+          _rejectedPreloads.remove(_rejectedPreloads.first);
+        }
+        _preparation.value = (
+          stage: FeedPreparationStage.inspecting,
+          fraction: null,
+        );
+        if (!_current(token)) return;
+        if (tryStream &&
+            await _tryMovieStream(
+              token,
+              source,
+              adapter,
+              MovieRecovery.software,
+            )) {
+          return;
+        }
+        if (!_current(token)) return;
+        if (issue == FeedFailure.overloaded) {
+          _load();
+        } else {
+          _finish(issue);
+        }
+        return;
+      }
       final local =
           (mode == FeedPlaybackMode.movie ||
               adapter is FeedWindowedCompatibility) &&
@@ -1253,7 +1332,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
             adapter.allowSoftwareVideo;
         if ((tryStream || afterIndex) &&
             adapter is FeedStreamingCompatibility) {
-          final handled = await _tryLocalStream(
+          final handled = await _tryMovieStream(
             token,
             source,
             adapter,
@@ -1299,7 +1378,12 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       if (_current(token) &&
           !(audioOnly && error.reason == FeedFailure.storage)) {
         compatibility?.cancel();
-        _finish(error.reason);
+        if (error.reason == FeedFailure.expired &&
+            (_video.uri.isScheme('https') || _video.uri.isScheme('http'))) {
+          _finishNetworkStream(token, error.reason);
+        } else {
+          _finish(error.reason);
+        }
         return;
       }
     } catch (_) {
@@ -1628,7 +1712,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       _resumeMs = _pendingSeek ?? value.position.inMilliseconds;
       _retried = _refreshed = _reconnected = _downgraded = false;
       _preloads = _Preloads.normal;
-      _alternative = false;
+      _triedAlternative = _alternative = false;
       _triedAudio = _triedVideoWindows = _rejectedRemux = false;
       _copy = _replacement = null;
       _attempts = 0;
@@ -1861,6 +1945,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
 
   void stop() {
     if (_owns) _revoke();
+    _rejectedPreloads.clear();
     _positions.clear();
     _index = -1;
   }

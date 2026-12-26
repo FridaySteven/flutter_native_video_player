@@ -190,6 +190,11 @@ class WindowAdapter extends StreamingAdapter
   }
 }
 
+class RangeAdapter extends WindowAdapter implements FeedRangeCompatibility {
+  @override
+  bool usesNetworkWindows(Uri source) => source.host == 'video.test';
+}
+
 Future<Object?> movieRead(int selection, int count, {int offset = 0}) async {
   Object? result;
   await messenger.handlePlatformMessage(
@@ -232,6 +237,193 @@ void main() {
     });
   });
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+  group('network software playback', () {
+    final remote = FeedVideo(
+      id: 'web',
+      uri: Uri.parse('https://video.test/header.mp4'),
+    );
+    final next = FeedVideo.asset('next', 'assets/next.mp4');
+
+    testWidgets(
+      'opens only after rejection, in one slot, without preparing a copy',
+      (tester) async {
+        final adapter = RangeAdapter();
+        final stream = LiveMovie();
+        final p = make(videos: [remote, next], compatibility: adapter)
+          ..select(0);
+        final original = token;
+        expect(adapter.windows, isEmpty);
+        expect(activations.single.arguments['item']['range'], isTrue);
+        expect(
+          activations.single.arguments['item']['uri'],
+          remote.uri.toString(),
+        );
+        await failWith('unsupported');
+        expect(p.preparation.value?.stage, FeedPreparationStage.inspecting);
+        expect(adapter.windows, [MovieRecovery.software]);
+        expect(adapter.opens, 0);
+        expect(adapter.repairs, isEmpty);
+        adapter.live.complete(stream);
+        await tester.pump();
+        expect(token, isNot(original));
+        expect(activations.last.arguments['single'], isTrue);
+        expect(
+          activations.last.arguments['item']['uri'],
+          startsWith('feedmovie://local/'),
+        );
+        expect(p.isStreamingSoftware, isTrue);
+        expect(await movieRead(original, 4), isNull);
+        final read = movieRead(token, 4);
+        await tester.pump();
+        expect(stream.calls, 1);
+        p.settle(1);
+        expect(stream.closed, isTrue);
+        expect(activations.last.arguments['neighbors'], isEmpty);
+        expect(activations.last.arguments['item']['range'], isNull);
+        stream.pending.complete(Uint8List(4));
+        expect(await read, isNull);
+        expect(p.value.id, 'next');
+        expect(adapter.source, isNull);
+        p.stop();
+      },
+    );
+
+    testWidgets('failed ranges never fall through to a whole-file download', (
+      tester,
+    ) async {
+      final adapter = RangeAdapter()..live.complete(null);
+      final p = make(videos: [remote], compatibility: adapter)..select(0);
+      await failWith('unsupported');
+      await tester.pump();
+      expect(p.value.failure, FeedFailure.unsupported);
+      expect(adapter.source, isNull);
+      expect(activations, hasLength(1));
+    });
+
+    testWidgets('an active stream failure cannot start a complete encode', (
+      tester,
+    ) async {
+      final stream = LiveMovie();
+      final adapter = RangeAdapter()..live.complete(stream);
+      final p = make(videos: [remote], compatibility: adapter)..select(0);
+      await failWith('unsupported');
+      await tester.pump();
+      await frame();
+      await failWith('decoder');
+      await tester.pump();
+      expect(stream.closed, isTrue);
+      expect(p.value.failure, FeedFailure.decoder);
+      expect(adapter.encodes, 0);
+      expect(adapter.source, isNull);
+      expect(activations, hasLength(2));
+    });
+
+    testWidgets('swiping away revokes a pending range open', (tester) async {
+      final adapter = RangeAdapter();
+      final stream = LiveMovie();
+      final p = make(videos: [remote, next], compatibility: adapter)..select(0);
+      await failWith('unsupported');
+      p.settle(1);
+      adapter.live.complete(stream);
+      await tester.pump();
+      expect(stream.closed, isTrue);
+      expect(p.value.id, 'next');
+      expect(p.preparation.value, isNull);
+      expect(activations, hasLength(2));
+      p.stop();
+    });
+
+    testWidgets('an expired range request can refresh the source once', (
+      tester,
+    ) async {
+      final stream = LiveMovie();
+      final adapter = RangeAdapter()..live.complete(stream);
+      final fresh = Uri.parse('https://video.test/header.mp4?revision=2');
+      var refreshes = 0;
+      final p = make(
+        videos: [remote],
+        compatibility: adapter,
+        refresh: (_) async {
+          refreshes++;
+          return fresh;
+        },
+      )..select(0);
+      await failWith('unsupported');
+      await tester.pump();
+      await frame();
+      final read = movieRead(token, 4);
+      await tester.pump();
+      stream.pending.completeError(
+        const FeedPreparationException(FeedFailure.expired),
+      );
+      expect(await read, isNull);
+      await tester.pump();
+      expect(stream.closed, isTrue);
+      expect(refreshes, 1);
+      expect(activations.last.arguments['item']['uri'], fresh.toString());
+      await failWith('expired');
+      await tester.pump();
+      expect(refreshes, 1);
+      expect(p.value.failure, FeedFailure.expired);
+      p.stop();
+    });
+
+    testWidgets(
+      'an expired range open refreshes the original after a failed alternate',
+      (tester) async {
+        final adapter = RangeAdapter();
+        final alternate = Uri.parse('https://video.test/smaller.mp4');
+        final fresh = remote.uri.replace(query: 'revision=2');
+        final player = make(
+          videos: [
+            FeedVideo(id: remote.id, uri: remote.uri, alternative: alternate),
+          ],
+          compatibility: adapter,
+          refresh: (_) async => fresh,
+        )..select(0);
+        await failWith('unsupported');
+        expect(activations.last.arguments['item']['uri'], alternate.toString());
+        await failWith('unsupported');
+        await tester.pump();
+        expect(adapter.windows, [MovieRecovery.software]);
+        adapter.live.completeError(
+          const FeedPreparationException(FeedFailure.expired),
+        );
+        await tester.pump();
+        expect(activations.last.arguments['item']['uri'], fresh.toString());
+        await frame();
+        expect(player.value.usedAlternative, isFalse);
+        expect(player.preparation.value, isNull);
+        await failWith('expired');
+        await tester.pump();
+        expect(player.value.failure, FeedFailure.expired);
+        expect(activations, hasLength(3));
+        player.stop();
+      },
+    );
+
+    testWidgets(
+      'a supplied rendition still wins and software can be disabled',
+      (tester) async {
+        final adapter = RangeAdapter()..allowSoftwareVideo = false;
+        final alternate = Uri.parse('https://video.test/smaller.mp4');
+        final p = make(
+          videos: [
+            FeedVideo(id: remote.id, uri: remote.uri, alternative: alternate),
+          ],
+          compatibility: adapter,
+        )..select(0);
+        await failWith('unsupported');
+        expect(activations.last.arguments['item']['uri'], alternate.toString());
+        await failWith('unsupported');
+        await tester.pump();
+        expect(p.value.failure, FeedFailure.unsupported);
+        expect(adapter.windows, isEmpty);
+        expect(adapter.source, isNull);
+      },
+    );
+  });
 
   testWidgets(
     'a stalled local opening can switch to software once after a fresh retry',
