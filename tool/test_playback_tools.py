@@ -8,11 +8,36 @@ from unittest.mock import patch
 
 import test_playback as runner
 import test_local_movies as movies
+import test_range_playback as ranges
 import playback_report as report
 from playback_report import memory_row
 
 
 class TargetTests(unittest.TestCase):
+    @patch.object(ranges, 'target_profile', return_value={})
+    @patch.object(ranges, 'capture', return_value='4567')
+    @patch.object(ranges, 'crash_signals', side_effect=[set(), {'codec service died'}])
+    def test_aborted_range_test_checks_crashes_and_closes_its_port(self, crash, capture, target):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'input.mp4'
+            path.write_bytes(b'fixture')
+            with patch('sys.argv', ['test_range_playback.py', 'android', 'emulator-5580', str(path)]), \
+                    patch.object(ranges, 'ThreadingHTTPServer') as server, \
+                    patch.object(ranges.subprocess, 'Popen') as launch, \
+                    patch.object(ranges.subprocess, 'run') as cleanup, patch('builtins.print'):
+                host = server.return_value.__enter__.return_value
+                host.server_port = 3456
+                run = launch.return_value.__enter__.return_value
+                run.returncode = 79
+                run.stdout = []
+                with self.assertRaisesRegex(RuntimeError, 'New Android crash signal'):
+                    ranges.main()
+                host.shutdown.assert_called_once()
+                cleanup.assert_called_once_with(
+                    ['adb', '-s', 'emulator-5580', 'reverse', '--remove', 'tcp:4567'],
+                    check=True, timeout=15)
+                self.assertEqual(crash.call_count, 2)
+
     @patch.object(movies, 'target_profile')
     def test_movie_runner_rejects_incompatible_checks_before_using_an_emulator(self, target):
         for flags in [['--compare', '--play-through'], ['--fps', '30'], ['--timeline'],
