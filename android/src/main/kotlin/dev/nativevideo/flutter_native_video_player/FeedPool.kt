@@ -37,6 +37,8 @@ internal class FeedPool(
         }
     }
     private var active: FeedSlot? = null
+    val collectDiagnostics get() = sources.collectDiagnostics
+    private var lastDiagnostic: String? = null
     private var standby: FeedSlot? = null
         set(value) {
             sources.admission.paired = value != null
@@ -232,6 +234,8 @@ internal class FeedPool(
             suppressStandby = false
             token = (args["token"] as Number).toLong()
             single = args["single"] == true
+            sources.collectDiagnostics = args["diagnostics"] == true
+            lastDiagnostic = null
             favorNext = args["favorNext"] == true
             held = false
             preloading = false
@@ -489,8 +493,21 @@ internal class FeedPool(
             } else if (current(slot)) {
                 main.removeCallbacks(timer)
                 discardStandby()
-                emit(mapOf("token" to token, "kind" to "error", "failure" to cause))
+                val event = mutableMapOf<String, Any?>("token" to token, "kind" to "error", "failure" to cause)
+                appendDiagnostics(slot, event)
+                emit(event)
             }
+        }
+    }
+
+    private fun appendDiagnostics(slot: FeedSlot, event: MutableMap<String, Any?>) {
+        if (!collectDiagnostics || !current(slot) || slot.player.currentMediaItem != slot.item) return
+        val summary = try {
+            slot.diagnostics(sources.inspection(slot.item))
+        } catch (_: Exception) { return }
+        if (summary != lastDiagnostic) {
+            event["diagnostics"] = summary
+            lastDiagnostic = summary
         }
     }
 
@@ -498,6 +515,7 @@ internal class FeedPool(
         val slot = active ?: return
         if (!current(slot) || slot.failed) return
         val data = slot.snapshot()
+        appendDiagnostics(slot, data)
         data["kind"] = "state"
         data["token"] = token
         data["players"] = if (standby == null) 1 else 2

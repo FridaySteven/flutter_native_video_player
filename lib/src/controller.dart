@@ -76,6 +76,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     bool muted = false,
     this.refreshSource,
     this.compatibility,
+    this.collectDiagnostics = false,
   }) : _videos = _validate(videos),
        _volume = muted ? 0 : 1,
        super(const FeedPlayback()) {
@@ -104,6 +105,22 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
 
   /// The optional recovery adapter owned and disposed by this controller.
   final FeedCompatibility? compatibility;
+
+  /// Opt in to bounded, in-memory Android playback and seek-map details.
+  /// Nothing is logged, persisted or sent to a server by this option.
+  final bool collectDiagnostics;
+  String? _nativeDiagnostics;
+  final _failedAttempts = <String>[];
+
+  /// Native details for the active selection, including up to two previous
+  /// failed attempts when recovery switched to a different media source.
+  String get playbackDiagnostics =>
+      [..._failedAttempts, ?_nativeDiagnostics].join('\n');
+
+  void _resetDiagnostics() {
+    _nativeDiagnostics = null;
+    _failedAttempts.clear();
+  }
 
   /// A callback to replace an expired remote source once per selection.
   ///
@@ -457,7 +474,10 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       _owner = this;
       _channel.setMethodCallHandler(_receive);
     }
-    if (!same) _rememberPosition();
+    if (!same) {
+      _resetDiagnostics();
+      _rememberPosition();
+    }
     if (index != _index && _index >= 0) _direction = index > _index ? 1 : -1;
     final rapid = !same && !_waitingForSelection && _now - _lastChange < 70;
     // A second call for the same held page may just be the pager settling.
@@ -501,6 +521,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
 
   void _start() {
     if (!_owns || _index < 0) return;
+    _resetDiagnostics();
     // Count settled pages only. A fling across many intermediate indices
     // provides no evidence of a sustained sequence of adjacent plays.
     final step = _committedIndex < 0 ? 0 : _index - _committedIndex;
@@ -656,6 +677,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       }
     });
     _send('activate', {
+      if (collectDiagnostics) 'diagnostics': true,
       'item': _itemMessage(_video, source),
       if (_separateAudio) 'audioBytes': _stream!.length,
       'play': _shouldPlay,
@@ -764,6 +786,12 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
       return;
     }
     if (_recovering || value.phase == FeedPhase.failed) return;
+    if (collectDiagnostics && (kind == 'state' || kind == 'error')) {
+      final summary = m['diagnostics'];
+      if (summary is String && summary.length <= 1400) {
+        _nativeDiagnostics = summary;
+      }
+    }
     if (kind == 'caption') {
       _caption.value = m['text'] as String? ?? '';
       return;
@@ -1043,6 +1071,14 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
 
   void _fail(FeedFailure issue, {bool audioOnly = false}) {
     if (!_owns || _recovering || value.phase == FeedPhase.failed) return;
+    if (collectDiagnostics) {
+      if (_failedAttempts.length == 2) _failedAttempts.removeAt(0);
+      _failedAttempts.add(
+        'attempt=$_attempts failure=${issue.name} positionMs=${value.position.inMilliseconds} '
+        'alternative=${_alternative || isStreamingMovie}\n${_nativeDiagnostics ?? "no native details"}',
+      );
+      _nativeDiagnostics = null;
+    }
     _audioInspection = null;
     _recovering = true;
     _watchdog?.cancel();
@@ -1573,22 +1609,26 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
     notifyListeners();
   }
 
+  static void _checkSpeed(double rate) {
+    if (!rate.isFinite || rate < 0.1 || rate > 4) throw RangeError.value(rate);
+  }
+
   void setSpeed(double speed) {
     _checkAlive();
-    if (!speed.isFinite || speed < 0.25 || speed > 3) {
-      throw RangeError.value(speed);
-    }
+    _checkSpeed(speed);
     _speed = speed;
     _temporarySpeed = null;
     if (_owns && !_held) _send('speed', {'speed': speed});
     notifyListeners();
   }
 
-  /// Temporary press-and-hold speed. Release with [endFastForward].
+  /// Temporary press-and-hold speed from 0.1× to 4×, including slow motion.
+  /// Call again to change the rate without replacing the user's normal speed.
+  /// Release with [endFastForward].
   /// Pausing, leaving the clip or losing focus also cancels the hold.
   void fastForward([double rate = 2]) {
     _checkAlive();
-    if (!rate.isFinite || rate <= 1 || rate > 3) throw RangeError.value(rate);
+    _checkSpeed(rate);
     if (!_ready || _inactive) return;
     _temporarySpeed = rate;
     _send('speed', {'speed': rate});
@@ -1955,6 +1995,7 @@ class FeedPlayerController extends ValueNotifier<FeedPlayback>
   }
 
   void _revoke() {
+    _resetDiagnostics();
     _send('release');
     _invalidate();
     _held = false;

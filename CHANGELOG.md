@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Forward playback now accepts 0.1× through 4×. Calling `fastForward(rate)` while holding changes the temporary rate and preserves the previous speed for release.
+- Android can now seek and resume supported local fragmented MP4 and Matroska recordings that lack a seek table, including MP4 fragments that inherit frame timing from the video track's `trex` box. The fallback reads headers and keeps the original picture and sound.
+- Hosts can enable `collectDiagnostics` to inspect Android seek decisions and playback errors for the current selection. Reports stay in memory and exclude source paths and media identifiers.
+
 - Added `holdForScroll()` to pause a feed until the host knows the final page or URL. Matching pictures can stay visible across list changes during the hold.
 - Light feed clips can resume one compressed preload after a brief burst of frame drops. A second burst or a memory warning keeps preloading off for that selection.
 - Added on-demand software playback for eligible local and remote feed videos. The [default limits](packages/feed_video_compat/README.md#recovery-limits) are 512 MiB and ten minutes for section-by-section conversion, and 64 MiB and 45 seconds for completed feed copies.

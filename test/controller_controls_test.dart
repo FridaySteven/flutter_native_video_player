@@ -106,6 +106,51 @@ void main() {
   });
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
 
+  testWidgets(
+    'native diagnostics are opt-in, scoped and survive a failed attempt',
+    (t) async {
+      final normal = feed();
+      expect(last('activate').arguments.containsKey('diagnostics'), isFalse);
+      await event('state', {'phase': 'playing', 'diagnostics': 'ignored'});
+      expect(normal.playbackDiagnostics, isEmpty);
+      normal.stop();
+      final p = FeedPlayerController(
+        videos: videos(),
+        collectDiagnostics: true,
+      );
+      addTearDown(p.dispose);
+      p.select(0);
+      final old = token;
+      expect(last('activate').arguments['diagnostics'], isTrue);
+      await event('state', {
+        'phase': 'playing',
+        'diagnostics': 'index=rebuilt',
+      });
+      await frame();
+      expect(p.playbackDiagnostics, 'index=rebuilt');
+      await event('error', {
+        'failure': 'decoder',
+        'diagnostics': 'Media3Error=4001',
+      });
+      await t.pump(const Duration(milliseconds: 140));
+      expect(token, isNot(old));
+      expect(p.playbackDiagnostics, contains('Media3Error=4001'));
+      await event('state', {'phase': 'paused', 'diagnostics': 'current'});
+      expect(p.playbackDiagnostics, contains('current'));
+      p.select(1);
+      p.settle(1);
+      await event('state', {
+        'token': old,
+        'phase': 'paused',
+        'diagnostics': 'stale',
+      });
+      expect(p.playbackDiagnostics, isEmpty);
+      await event('state', {'phase': 'paused', 'diagnostics': 'x' * 1700});
+      expect(p.playbackDiagnostics, isEmpty);
+      p.stop();
+    },
+  );
+
   test('quality lists are immutable and every source has URI validation', () {
     final named = {'small': Uri.file('/small')};
     final v = FeedVideo(id: 'a', uri: Uri.file('/a'), qualities: named);
@@ -275,6 +320,42 @@ void main() {
       p.stop();
     },
   );
+
+  testWidgets('a hold can slow down and speed up without changing the preset', (
+    tester,
+  ) async {
+    final p = feed();
+    await frame();
+    p.setSpeed(1.25);
+    p.pause();
+    p.fastForward();
+    expect(p.playWhenReady, isTrue);
+    expect(p.speed, 2);
+    for (final rate in [.1, .25, 2.0, 3.0, 4.0, .25]) {
+      p.fastForward(rate);
+      expect(p.isFastForwarding, isTrue);
+      expect(p.speed, rate);
+      expect(last('speed').arguments['speed'], rate);
+    }
+    for (final invalid in [0.0, .09, 4.1, double.infinity, double.nan]) {
+      expect(() => p.fastForward(invalid), throwsRangeError);
+      expect(() => p.setSpeed(invalid), throwsRangeError);
+    }
+    expect(p.speed, .25);
+    p.endFastForward();
+    expect(p.isFastForwarding, isFalse);
+    expect(p.speed, 1.25);
+    expect(last('speed').arguments['speed'], 1.25);
+    p.fastForward(.25);
+    p.pause();
+    expect(p.isFastForwarding, isFalse);
+    expect(p.speed, 1.25);
+    for (final rate in [.1, 4.0]) {
+      p.setSpeed(rate);
+      expect(last('speed').arguments['speed'], rate);
+    }
+    p.stop();
+  });
 
   testWidgets('mute restores sound and a speed hold never follows a swipe', (
     t,

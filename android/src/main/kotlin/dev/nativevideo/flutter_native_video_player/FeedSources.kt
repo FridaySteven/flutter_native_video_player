@@ -32,8 +32,13 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorOutput
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.ForwardingExtractor
+import androidx.media3.extractor.IndexSeekMap
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.mkv.MatroskaExtractor
+import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.ts.TsExtractor
 import java.io.File
 
@@ -117,6 +122,7 @@ internal object FeedDisk {
  * references. Bound the duration and seek probe independently of load control. */
 @UnstableApi
 private class FeedExtractors(
+    private val diagnostics: SeekMapDiagnostics? = null,
     private val factory: ExtractorsFactory = DefaultExtractorsFactory()
         .setTsExtractorTimestampSearchBytes(2 * 1024 * 1024)
 ) : ExtractorsFactory by factory {
@@ -125,13 +131,33 @@ private class FeedExtractors(
         if (uri.scheme != "file" && uri.scheme != "asset") return extractors
         return Array(extractors.size) { index ->
             val extractor = extractors[index]
-            if (extractor.underlyingImplementation !is TsExtractor) extractor
-            else object : ForwardingExtractor(extractor) {
+            val type = extractor.underlyingImplementation
+            val path = uri.path
+            val base = if (type is TsExtractor) object : ForwardingExtractor(extractor) {
                 override fun seek(position: Long, timeUs: Long) {
                     // The TS seeker locates clock references, not keyframes.
                     // Leave Media3's sample queues and rendering target at
                     // timeUs while the extractor reads a bounded lead-in.
                     super.seek(position, PlaybackPolicy.transportSearchUs(timeUs))
+                }
+            } else extractor
+            val indexable = uri.scheme == "file" && uri.authority.isNullOrEmpty() && !path.isNullOrEmpty() &&
+                (type is MatroskaExtractor || type is FragmentedMp4Extractor)
+            if (!indexable && diagnostics == null) base else object : ForwardingExtractor(base) {
+                override fun init(output: ExtractorOutput) {
+                    diagnostics?.started(type)
+                    super.init(object : ExtractorOutput by output {
+                        override fun seekMap(seekMap: SeekMap) {
+                            var detail: String? = null
+                            val table = if (!indexable || seekMap.isSeekable) null else
+                                LocalSeekIndex.read(File(requireNotNull(path)), type is MatroskaExtractor,
+                                    seekMap.durationUs, if (diagnostics == null) null else { text -> detail = text })
+                            val effective = if (table == null) seekMap else
+                                IndexSeekMap(table.positions, table.timesUs, table.durationUs)
+                            diagnostics?.result(seekMap, effective, detail)
+                            output.seekMap(effective)
+                        }
+                    })
                 }
             }
         }
@@ -149,6 +175,18 @@ internal class FeedSources(
     private val http = DefaultHttpDataSource.Factory()
         .setConnectTimeoutMs(6500).setReadTimeoutMs(8000)
     private val direct = DefaultMediaSourceFactory(DefaultDataSource.Factory(app, http), FeedExtractors())
+    var collectDiagnostics = false
+    private val observations = mutableMapOf<MediaItem, SeekMapDiagnostics>()
+    fun inspection(item: MediaItem) = observations[item]
+
+    // Attach the observation to the exact source, including a preloaded
+    // neighbor. A late loader can update only its own discarded observation.
+    private fun localFactory(item: MediaItem): DefaultMediaSourceFactory {
+        if (!collectDiagnostics || item.localConfiguration?.uri?.scheme != "file") return direct
+        val observation = SeekMapDiagnostics()
+        observations[item] = observation
+        return DefaultMediaSourceFactory(DefaultDataSource.Factory(app, http), FeedExtractors(observation))
+    }
     private val movies = DefaultMediaSourceFactory(androidx.media3.datasource.DataSource.Factory { MovieDataSource(channel) })
     private val rangedHttp = DataSource.Factory { RangeDataSource(http.createDataSource()) }
     private val ranged by lazy { DefaultMediaSourceFactory(rangedHttp, FeedExtractors()) }
@@ -203,7 +241,7 @@ internal class FeedSources(
     // the seekable PCM replacement and video from the same playback clock.
     fun withMovieAudio(item: MediaItem, token: Long, length: Long): MediaSource {
         require(item.localConfiguration?.uri?.scheme == "file" && length in 45L..0xffffffffL)
-        val original = FilteringMediaSource(direct.createMediaSource(item),
+        val original = FilteringMediaSource(localFactory(item).createMediaSource(item),
             setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_TEXT))
         val audio = MediaItem.fromUri("feedmovie://local/$token/$length.wav")
         return MergingMediaSource(original, movies.createMediaSource(audio))
@@ -229,21 +267,22 @@ internal class FeedSources(
         val source = when {
             item.localConfiguration?.tag == true -> if (useCache) cachedRanges else ranged
             useCache -> cached
-            else -> direct
+            else -> localFactory(item)
         }
         manager.add(source.createMediaSource(item), rank)
     }
 
     fun source(item: MediaItem, fresh: Boolean = false): MediaSource {
         if (item.localConfiguration?.uri?.scheme == "feedmovie") return movies.createMediaSource(item)
-        val fallback = if (item.localConfiguration?.tag == true) ranged else direct
-        if (fresh) return fallback.createMediaSource(item)
+        fun fallback() = if (item.localConfiguration?.tag == true) ranged else localFactory(item)
+        if (fresh) return fallback().createMediaSource(item)
         add(item)
-        return manager.getMediaSource(item) ?: fallback.createMediaSource(item)
+        return manager.getMediaSource(item) ?: fallback().createMediaSource(item)
     }
 
     fun update(active: MediaItem, nearby: List<MediaItem>, allow: Boolean) {
         val keep = nearby.toSet() + active
+        if (observations.isNotEmpty()) observations.keys.retainAll(keep)
         targets = if (allow) nearby else emptyList()
         for (old in keys.keys.toList()) {
             if (old !in keep) {
@@ -259,6 +298,7 @@ internal class FeedSources(
     }
 
     fun close() {
+        observations.clear()
         targets = emptyList()
         manager.release()
     }

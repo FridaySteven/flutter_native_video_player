@@ -139,6 +139,8 @@ The suite also checks a single playback attempt, switching off background audio 
 
 The ordinary `controls` suite needs no external interaction. Generate just the included small assets with `python3 tool/generate_fixtures.py` when changing the fixtures. The scripts never require personal media.
 
+From the example directory, run `fvm flutter test --no-pub -d "$EMULATOR" integration_test/local_seek_index_test.dart` on an explicitly targeted Android emulator. The test assembles a temporary local MP4 from the bundled fragments without their streaming indexes. It mixes video track defaults (`trex`) and fragment defaults (`tfhd`), checks a new rendered picture after each paused seek, reopens at a saved offset and verifies the file bytes are unchanged.
+
 To reproduce the [controller swipe tests](../docs/controller-tests.md), run these with the small Android guest and the iPhone simulator. Each endurance run checks the first picture and audio selection on every switch. The test allows one second for track selection after promoting a muted standby. It records the original first-frame time even when the audio track is still pending. For clips with audio, `audioLagP95` and `audioLagMax` measure milliseconds from the first matching picture notification to a matching selected track. A track already selected on that notification counts as zero. These measurements cannot establish audible output or lip sync.
 
 ```sh

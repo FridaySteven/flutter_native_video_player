@@ -40,6 +40,9 @@ internal class FeedSlot(
     private var waitingForPicture = false
     private var audioOnly = false
     private var seekSerial = 0L
+    private var initialMs = 0L
+    private var lastSeekMs: Long? = null
+    private var lastError: String? = null
     val output: Surface? get() = surface
     val reversing: Boolean get() = reverseRate > 0
     val seekable: Boolean get() = player.isCurrentMediaItemSeekable && player.duration > 0
@@ -91,6 +94,8 @@ internal class FeedSlot(
     fun load(value: MediaItem, source: MediaSource, position: Long, warm: Boolean, audible: Boolean = false) {
         selection = null
         resetControls()
+        initialMs = position
+        lastError = null
         speculating = warm
         (player.trackSelector as FeedSelector).speculative = warm
         player.volume = 0f
@@ -142,10 +147,12 @@ internal class FeedSlot(
         tracks.reset()
         setAudioOnly(false)
         seekSerial = 0
+        lastSeekMs = null
     }
 
     fun seek(position: Long, serial: Long = 0) {
         stopReverse()
+        lastSeekMs = position
         player.seekTo(position.coerceAtLeast(0))
         seekSerial = serial
     }
@@ -313,6 +320,7 @@ internal class FeedSlot(
             return
         }
         if (failed || player.currentMediaItem != item) return
+        if (owner.collectDiagnostics) lastError = PlaybackDiagnostics.error(error)
         val causes = generateSequence<Throwable>(error) { it.cause }.take(8).toList()
         val http = causes.filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
         val problem = when {
@@ -369,6 +377,10 @@ internal class FeedSlot(
         player.volume = 0f
         owner.error(this, problem)
     }
+
+    fun diagnostics(observation: SeekMapDiagnostics?): String =
+        PlaybackDiagnostics.snapshot(player, decoder, observation, lastError, initialMs, lastSeekMs,
+            seekSerial, surface?.isValid == true)
 
     fun snapshot(): MutableMap<String, Any?> {
         val counters = player.videoDecoderCounters
