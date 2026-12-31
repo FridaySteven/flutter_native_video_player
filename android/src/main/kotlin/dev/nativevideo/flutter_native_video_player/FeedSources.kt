@@ -11,6 +11,7 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
@@ -25,6 +26,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.FilteringMediaSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.source.preload.DefaultPreloadManager
 import androidx.media3.exoplayer.source.preload.DefaultPreloadManager.PreloadStatus
 import androidx.media3.exoplayer.source.preload.PreloadManagerListener
@@ -118,14 +120,30 @@ internal object FeedDisk {
     }
 }
 
-/** Large pictures can put more than a megabyte between MPEG-TS program clock
- * references. Bound the duration and seek probe independently of load control. */
+/** Media3 can seek inside a fragment or cluster even where the platform's
+ * retriever only returns its first frame. Reuse the file's validated fallback
+ * table, if any. A native seek table is parsed by the preview extractor itself. */
+@UnstableApi
+internal class LocalPreview(private val file: File, val table: LocalSeekIndex.Table?) {
+    private val length = file.length()
+    private val modified = file.lastModified()
+
+    fun matches(uri: Uri) = uri.scheme == "file" && uri.path == file.path &&
+        file.length() == length && file.lastModified() == modified
+
+    fun factory() = ProgressiveMediaSource.Factory(FileDataSource.Factory(), FeedExtractors(preview = this))
+}
+
 @UnstableApi
 private class FeedExtractors(
-    private val diagnostics: SeekMapDiagnostics? = null,
+    val diagnostics: SeekMapDiagnostics? = null,
+    private val preview: LocalPreview? = null,
     private val factory: ExtractorsFactory = DefaultExtractorsFactory()
         .setTsExtractorTimestampSearchBytes(2 * 1024 * 1024)
 ) : ExtractorsFactory by factory {
+    @Volatile var localPreview: LocalPreview? = null
+        private set
+
     override fun createExtractors(uri: Uri, responseHeaders: Map<String, List<String>>): Array<Extractor> {
         val extractors = factory.createExtractors(uri, responseHeaders)
         if (uri.scheme != "file" && uri.scheme != "asset") return extractors
@@ -149,11 +167,18 @@ private class FeedExtractors(
                     super.init(object : ExtractorOutput by output {
                         override fun seekMap(seekMap: SeekMap) {
                             var detail: String? = null
-                            val table = if (!indexable || seekMap.isSeekable) null else
-                                LocalSeekIndex.read(File(requireNotNull(path)), type is MatroskaExtractor,
+                            val file = if (indexable) File(requireNotNull(path)) else null
+                            val table = when {
+                                file == null || seekMap.isSeekable -> null
+                                preview != null -> preview.table
+                                else -> LocalSeekIndex.read(file, type is MatroskaExtractor,
                                     seekMap.durationUs, if (diagnostics == null) null else { text -> detail = text })
+                            }
                             val effective = if (table == null) seekMap else
                                 IndexSeekMap(table.positions, table.timesUs, table.durationUs)
+                            if (preview == null && file != null && effective.isSeekable) {
+                                localPreview = LocalPreview(file, table)
+                            }
                             diagnostics?.result(seekMap, effective, detail)
                             output.seekMap(effective)
                         }
@@ -176,16 +201,17 @@ internal class FeedSources(
         .setConnectTimeoutMs(6500).setReadTimeoutMs(8000)
     private val direct = DefaultMediaSourceFactory(DefaultDataSource.Factory(app, http), FeedExtractors())
     var collectDiagnostics = false
-    private val observations = mutableMapOf<MediaItem, SeekMapDiagnostics>()
-    fun inspection(item: MediaItem) = observations[item]
+    private val localExtractors = mutableMapOf<MediaItem, FeedExtractors>()
+    fun inspection(item: MediaItem) = localExtractors[item]?.diagnostics
+    fun preview(item: MediaItem) = localExtractors[item]?.localPreview
 
-    // Attach the observation to the exact source, including a preloaded
-    // neighbor. A late loader can update only its own discarded observation.
+    // Retain the recovered table only for the selected file and its bounded
+    // preload window. Late loaders update only their own discarded factory.
     private fun localFactory(item: MediaItem): DefaultMediaSourceFactory {
-        if (!collectDiagnostics || item.localConfiguration?.uri?.scheme != "file") return direct
-        val observation = SeekMapDiagnostics()
-        observations[item] = observation
-        return DefaultMediaSourceFactory(DefaultDataSource.Factory(app, http), FeedExtractors(observation))
+        if (item.localConfiguration?.uri?.scheme != "file") return direct
+        val extractors = FeedExtractors(if (collectDiagnostics) SeekMapDiagnostics() else null)
+        localExtractors[item] = extractors
+        return DefaultMediaSourceFactory(DefaultDataSource.Factory(app, http), extractors)
     }
     private val movies = DefaultMediaSourceFactory(androidx.media3.datasource.DataSource.Factory { MovieDataSource(channel) })
     private val rangedHttp = DataSource.Factory { RangeDataSource(http.createDataSource()) }
@@ -282,7 +308,7 @@ internal class FeedSources(
 
     fun update(active: MediaItem, nearby: List<MediaItem>, allow: Boolean) {
         val keep = nearby.toSet() + active
-        if (observations.isNotEmpty()) observations.keys.retainAll(keep)
+        if (localExtractors.isNotEmpty()) localExtractors.keys.retainAll(keep)
         targets = if (allow) nearby else emptyList()
         for (old in keys.keys.toList()) {
             if (old !in keep) {
@@ -298,7 +324,7 @@ internal class FeedSources(
     }
 
     fun close() {
-        observations.clear()
+        localExtractors.clear()
         targets = emptyList()
         manager.release()
     }

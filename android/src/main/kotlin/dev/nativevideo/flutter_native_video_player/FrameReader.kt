@@ -12,15 +12,20 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import androidx.core.graphics.scale
+import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.effect.Presentation
+import androidx.media3.inspector.frame.FrameExtractor
 import java.io.ByteArrayOutputStream
 import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.IOException
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlin.math.roundToInt
 
 /** One worker and at most one waiting request across all selections. Never
@@ -111,10 +116,12 @@ internal class FrameReader(private val app: Context, private val channel: io.flu
         }
     }
 
-    fun preview(uri: Uri, position: Long, size: Int, fresh: Boolean, reply: (Any?) -> Unit) {
+    fun preview(uri: Uri, position: Long, size: Int, fresh: Boolean,
+                local: LocalPreview?, reply: (Any?) -> Unit) {
         cancel()
         val request = revision
         submit(Job({
+            if (local != null) return@Job indexedPreview(uri, local, position, size, request)
             val remote = uri.scheme == "http" || uri.scheme == "https"
             val reader = MediaMetadataRetriever()
             if (remote || uri.scheme == "feedmovie") {
@@ -135,6 +142,33 @@ internal class FrameReader(private val app: Context, private val channel: io.flu
         }, reply))
     }
 
+    // Never fall back to an unverified keyframe if this exact read fails.
+    private fun indexedPreview(uri: Uri, local: LocalPreview, position: Long,
+                               size: Int, request: Long): ByteArray? {
+        if (request != revision || !local.matches(uri)) return null
+        FrameExtractor.Builder(app, MediaItem.fromUri(uri))
+            .setMediaSourceFactory(local.factory())
+            .setEffects(listOf(Presentation.createForHeight(size)))
+            .build().use { extractor ->
+                val future = extractor.getFrame(position)
+                val deadline = SystemClock.elapsedRealtime() + 3500
+                try {
+                    while (request == revision && SystemClock.elapsedRealtime() < deadline) {
+                        val frame = try { future.get(50, TimeUnit.MILLISECONDS) }
+                            catch (_: TimeoutException) { continue }
+                        if (frame.presentationTimeMs !in position - 100..position + 100 || !local.matches(uri)) {
+                            frame.bitmap.recycle()
+                            return null
+                        }
+                        return jpeg(frame.bitmap, size, request)
+                    }
+                } finally {
+                    if (!future.isDone) future.cancel(false)
+                }
+            }
+        return null
+    }
+
     private fun extract(reader: MediaMetadataRetriever, position: Long, size: Int, request: Long): ByteArray? {
         val w = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
         val h = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
@@ -144,6 +178,10 @@ internal class FrameReader(private val app: Context, private val channel: io.flu
         } else {
             reader.getFrameAtTime(position * 1000, MediaMetadataRetriever.OPTION_CLOSEST)
         } ?: return null
+        return jpeg(source, size, request)
+    }
+
+    private fun jpeg(source: Bitmap, size: Int, request: Long): ByteArray? {
         try {
             if (request != revision) return null
             val ratio = size.toFloat() / maxOf(source.width, source.height)

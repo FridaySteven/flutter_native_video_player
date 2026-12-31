@@ -458,8 +458,8 @@ internal class FeedPool(
                     }
                     val position = (args["position"] as Number).toLong().coerceIn(0, player.duration - 1)
                     val size = (args["size"] as Number).toInt().coerceIn(32, 512)
-                    frames.preview(uri, position, size, freshSource) {
-                        reply(if (valid()) it else null)
+                    frames.preview(uri, position, size, freshSource, sources.preview(slot.item)) {
+                        reply(if (valid() && output.isValid) it else null)
                     }
                 }
             }

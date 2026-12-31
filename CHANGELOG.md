@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Android seek previews for local fragmented MP4 and Matroska files now use Media3's frame timestamps and reuse the recovered seek table when available. The player discards previews that are stale or more than 100 ms from the requested time.
 - Forward playback now accepts 0.1× through 4×. Calling `fastForward(rate)` while holding changes the temporary rate and preserves the previous speed for release.
 - Android can now seek and resume supported local fragmented MP4 and Matroska recordings that lack a seek table, including MP4 fragments that inherit frame timing from the video track's `trex` box. The fallback reads headers and keeps the original picture and sound.
 - Hosts can enable `collectDiagnostics` to inspect Android seek decisions and playback errors for the current selection. Reports stay in memory and exclude source paths and media identifiers.

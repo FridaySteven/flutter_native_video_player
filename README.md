@@ -117,6 +117,8 @@ Steps and reverse return whether the command was accepted. The displayed picture
 
 The [example slider][example-controls] samples a drag and seeks once on release. Preview requests are best effort for seekable AVC and HEVC up to 1920 × 1088 pixels by area. A preview can use a short-lived system image decoder. It releases the spare playback slot first. Memory pressure, excessive heat, a superseding request, an unsupported source or a swipe can return null. Android also requires the active decoder to report support for at least two simultaneous instances. It uses the progressive playback cache and bounds the bytes, range changes and time spent on each remote preview.
 
+For local fragmented MP4 and Matroska, Android uses Media3 frame extraction and reuses the recovered seek table when present. It discards a preview if the file changed, the request expired or the picture timestamp differs from the requested time by more than 100 ms. When the drag target changes, clear the previous image before requesting the next one.
+
 ### Audio tracks, captions and quality
 
 After the first picture, call `await feed.getTracks()`. Each `FeedTrack` belongs to one playback attempt. Refresh the list after changing the source, retrying or restoring a released session. Stale handles return false. Empty lists mean no choices were advertised.

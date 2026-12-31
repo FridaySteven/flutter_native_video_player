@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_native_video_player/flutter_native_video_player.dart';
@@ -76,6 +77,35 @@ Future<File> _recording(Directory folder) async {
   return file.writeAsBytes(bytes.takeBytes());
 }
 
+Future<Uint8List> _preview(FeedPlayerController player, int ms) async {
+  final bytes = await player.thumbnailAt(
+    Duration(milliseconds: ms),
+    maxSize: 160,
+  );
+  expect(bytes, isNotNull, reason: 'Expected a preview at $ms ms');
+  final codec = await ui.instantiateImageCodec(
+    bytes!,
+    targetWidth: 80,
+    targetHeight: 45,
+  );
+  final image = (await codec.getNextFrame()).image;
+  try {
+    final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    return Uint8List.sublistView(data!);
+  } finally {
+    image.dispose();
+    codec.dispose();
+  }
+}
+
+int _difference(Uint8List a, Uint8List b) {
+  var error = 0;
+  for (var i = 0; i < a.length; i++) {
+    error += (a[i] - b[i]).abs();
+  }
+  return error;
+}
+
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   testWidgets('seek and reopen an unindexed local fragmented MP4', (t) async {
@@ -84,7 +114,10 @@ void main() {
     final file = await _recording(folder);
     final original = await file.readAsBytes();
     final p = FeedPlayerController(
-      videos: [FeedVideo(id: 'recording', uri: file.uri)],
+      videos: [
+        FeedVideo(id: 'recording', uri: file.uri),
+        FeedVideo.asset('reference', 'assets/landscape.mp4'),
+      ],
       mode: FeedPlaybackMode.movie,
       collectDiagnostics: true,
       loop: false,
@@ -99,7 +132,13 @@ void main() {
     expect(p.value.duration.inMilliseconds, closeTo(3000, 50));
     p.pause();
     await waitFor(t, p, (s) => s.phase == FeedPhase.paused);
-    for (final target in [2430, 470, 1630]) {
+    const times = [2430, 470, 1630];
+    final pictures = <int, Uint8List>{};
+    for (final target in times) {
+      final position = await p.readPosition();
+      expect(position, isNotNull);
+      pictures[target] = await _preview(p, target);
+      expect(await p.readPosition(), position);
       final frames = p.value.renderedFrames;
       p.seekTo(Duration(milliseconds: target));
       await waitFor(
@@ -125,6 +164,26 @@ void main() {
     expect(p.value.isSeekable, isTrue);
     expect(p.value.usedAlternative, isFalse);
     expect(p.value.playerCount, 1);
+    // The bundled CMAF fragments contain the same samples as landscape.mp4.
+    // Compare decoded pictures, not JPEG bytes, across the two extractors.
+    p.select(1, autoplay: false);
+    await waitFor(
+      t,
+      p,
+      (s) => s.index == 1 && s.hasFrame && s.phase == FeedPhase.paused,
+    );
+    for (final ms in times) {
+      final reference = await _preview(p, ms);
+      final match = _difference(reference, pictures[ms]!);
+      for (final other in times.where((time) => time != ms)) {
+        expect(
+          match,
+          lessThan(_difference(reference, pictures[other]!)),
+          reason:
+              'The preview at $ms ms should match its own scene, not $other ms',
+        );
+      }
+    }
     expect(await file.readAsBytes(), original);
     p.stop();
   }, skip: !Platform.isAndroid);
